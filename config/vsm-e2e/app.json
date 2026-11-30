@@ -1,13 +1,18 @@
 {
     "HOSTNAME": "vsm.local.kronus.network",
-    "REDIS_HOST": "redis",
-    "REDIS_PORT": "6379",
+    "REDIS_URL": "redis://redis:6379/0",
+    "VAULT_CA": null,
+    "REDIS_CA": null,
+    "REDIS_RECORD_SECRET": "devel-record-secret-change-me",
     "VAULT_URL": "http://hcv.local.kronus.network",
     "AUTH_ISSUER": "http://kc.local.kronus.network/realms/devel",
     "AUTH_CLIENT_ID": "vsm",
     "AUTH_CLIENT_SECRET": "devel1234",
     "AUTH_USERNAME_FIELD": "preferred_username",
     "AUTH_GROUPS_FIELD": "groups",
+    "ISSUE_LIMIT_PER_HOUR": 10,
+    "ISSUE_WINDOW_SECS": 3600,
+    "TRUST_PROXY": false,
     "ENV": "development",
     "SESSION_SECRET": "itsasecret"    
 }

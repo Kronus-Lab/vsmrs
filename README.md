@@ -61,10 +61,10 @@ cargo build --release
 ./target/release/vsm
 ```
 
-`SESSION_SECRET`, `ENV`, `HOSTNAME`, `REDIS_HOST`, `REDIS_PORT`, `VAULT_URL`,
-`CUSTOM_VAULT_CA` (optional), `AUTH_ISSUER`, `AUTH_CLIENT_ID`,
-`AUTH_CLIENT_SECRET`, `AUTH_USERNAME_FIELD`, and `AUTH_GROUPS_FIELD` are loaded
-from `app.json`; each mapping in `vpn_group_mapping.json` supplies
+`SESSION_SECRET`, `ENV`, `HOSTNAME`, `REDIS_URL`, `VAULT_URL`,
+`VAULT_CA` (optional), `REDIS_CA` (optional), `REDIS_RECORD_SECRET` (optional), `AUTH_ISSUER`,
+`AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_USERNAME_FIELD`, and
+`AUTH_GROUPS_FIELD` are loaded from `app.json`; each mapping in `vpn_group_mapping.json` supplies
 `vpn_server`, `idp_group`, `vault_metadata_mountpoint`, `vault_metadata_path`,
 `vault_pki_mountpoint`, `vault_jwt_role`, and `vault_jwt_path`. Duplicate
 `vpn_server` values or missing/invalid keys abort startup. `SESSION_SECRET`
@@ -72,21 +72,48 @@ must be at least 32 bytes unless `ENV=development`; `ENV=development` changes
 tracing, the callback scheme, Vault TLS verification, and cookie
 `Secure`/`Domain` behavior — never use it in production.
 
+`REDIS_URL` must be `redis://` or `rediss://` with a host, no query or fragment,
+and database 0 only. Outside development it must be `rediss://` with a username
+and password; the endpoint is logged only without userinfo. Redis runs on a
+private network with protected mode and an ACL user `vsm` restricted to
+`+@read +@write +@scripting` (scripting is needed by the Lua rate limiter).
+
+`REDIS_RECORD_SECRET` is the optional long-lived root secret for Redis token
+records and pending-login cookies. When it is present, records and pending
+cookies survive a restart (all replicas must share it). When it is absent, a
+cryptographically random secret is generated at startup and held only in
+process memory: records and pending cookies become invalid on restart. One
+HKDF-derived `cookie::Key` provides the AES-256-GCM encryption key for both
+Redis records and the encrypted `oidc_pending` cookie; a separate HKDF label
+derives the Redis envelope HMAC key. `SESSION_SECRET` is unchanged and only
+signs the `session` cookie.
+
 **Breaking configuration change:** `FLASK_SECRET` was renamed to
-`SESSION_SECRET`. Update deployed `app.json` files before upgrading: startup
-now fails when `SESSION_SECRET` is absent (or too short outside development).
-The former application-entrypoint key is no longer read.
+`SESSION_SECRET`, and `REDIS_HOST`/`REDIS_PORT` were replaced by `REDIS_URL`.
+Update deployed `app.json` files before upgrading: startup now fails when
+`SESSION_SECRET` is absent (or too short outside development) or `REDIS_URL` is
+missing/invalid. The former application-entrypoint key is no longer read.
 
-### Vault CA trust
+### Custom CA trust (`VAULT_CA`, `REDIS_CA`)
 
-`CUSTOM_VAULT_CA` accepts either an inline PEM certificate or a path to a PEM
-file (a value that is not PEM is treated as a path). The CA is merged into the
-embedded root store for Vault requests only. Mount the PEM file read-only into
-the container (for example `-v "$PWD/vault-ca.pem:/app/vault-ca.pem:ro"`), set
-`CUSTOM_VAULT_CA` to the path, and ensure UID `65532` can read it. Never add the
-CA file to the image, and never print the config or CA contents in logs,
-scripts, or CI output: the application deliberately logs only a trust-source
-status line, not the CA value.
+Both `VAULT_CA` and `REDIS_CA` are optional. Each accepts either an inline PEM
+certificate or a path to a PEM file; a value that is not PEM is treated as a
+path. When unset (or `null`, as in the shipped fixtures), the application uses
+its default trust store. There is no alias for the former `CUSTOM_VAULT_CA` key.
+
+`VAULT_CA` is merged into the embedded root store for Vault requests only.
+`REDIS_CA` applies to both Redis connections (session store and issuance
+limiter) and **replaces the default roots** rather than extending them: only
+the supplied CA is trusted when it is set. This matters for `rediss://`
+endpoints whose certificate is issued by a private CA; hostname verification
+remains enabled in both cases.
+
+Mount a PEM file read-only into the container (for example
+`-v "$PWD/vault-ca.pem:/app/vault-ca.pem:ro"`), set the corresponding key to
+its path, and ensure UID `65532` can read it. Never add the CA file to the
+image, and never print the config or CA contents in logs, scripts, or CI
+output: the application deliberately logs only a trust-source status line, not
+the CA value.
 
 ## HTTP and security contract
 
@@ -107,7 +134,12 @@ never reach Vault. Session cookies are signed opaque UUIDs, never tokens, and
 carry `HttpOnly`, `SameSite=Strict`, `Path=/`, plus `Secure` and
 `Domain=HOSTNAME` outside development. Sessions expire at the stored
 `expires_at` (strictly greater than now), with a Redis TTL and deletion on
-read. API errors are single, well-formed JSON objects with an `error-message`
+read. Redis records are versioned, HMAC-authenticated envelopes with an
+AES-256-GCM-encrypted access token; malformed, legacy, tampered or relocated
+records are rejected. Pending logins no longer touch Redis: the complete login
+(state, nonce, PKCE verifier, issue time) travels in a short-lived encrypted
+`oidc_pending` cookie with a server-side 600-second age check and one-shot
+replay protection. API errors are single, well-formed JSON objects with an `error-message`
 field; browser-route errors are small HTML pages. A missing groups claim is a
 `500` (JSON on APIs), not a silent denial.
 
@@ -128,8 +160,14 @@ npm run audit              # cargo audit
 `cargo audit` uses `.cargo/audit.toml` to ignore only `RUSTSEC-2023-0071`
 (unreachable RSA private-key path; see the comment in that file). All other
 advisories are enforced. To build the statically linked binary and the scratch
-image (the binary is compiled in a pinned builder container into `dist/vsm`,
-then packaged into a `FROM scratch` image):
+image, `npm run build` (`./scripts/build-image.sh`) compiles the release binary
+for `x86_64-unknown-linux-musl` in a digest-pinned Rust builder container derived
+locally with the required musl build packages. Dependencies are fetched with
+`cargo fetch --locked --target`, then the actual compile runs in a second
+container with `--network none` and `CARGO_NET_OFFLINE=true`. The resulting
+`dist/vsm` is packaged into a `FROM scratch` image; push builds add
+`--provenance=true --sbom=true`, and published images are cosign-signed and
+verified by digest in CI.
 
 ```sh
 npm run build                 # or: ./scripts/build-image.sh

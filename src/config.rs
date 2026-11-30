@@ -886,6 +886,22 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{} fails to load: {error:#}", app_path.display()));
             assert!(config.is_development());
             assert!(!mappings.is_empty());
+            assert_eq!(config.vault_ca, None);
+            assert_eq!(config.redis_ca, None);
+
+            // The shipped fixtures document the default explicitly: `null`
+            // means no custom CA (default trust), never an inline certificate.
+            let text = std::fs::read_to_string(&app_path).expect("fixture is readable");
+            assert!(
+                text.contains("\"VAULT_CA\": null"),
+                "{} must declare VAULT_CA: null",
+                app_path.display()
+            );
+            assert!(
+                text.contains("\"REDIS_CA\": null"),
+                "{} must declare REDIS_CA: null",
+                app_path.display()
+            );
         }
     }
 }

@@ -36,16 +36,21 @@ Loaded once at process start from a path relative to the working directory (`/ap
 
 | Key | Type | Meaning |
 |---|---|---|
-| `SESSION_SECRET` | string | Cookie-signing secret; stable across replicas. >= 32 bytes outside development. |
+| `SESSION_SECRET` | string | Cookie-signing secret; stable across replicas. >= 32 bytes outside development. Unchanged by the shared record key. |
 | `ENV` | `"development"` or other | Selects debug logging, HTTP redirect URI, Vault TLS verification, cookie `Secure`/`Domain`. Never use `development` in production. |
 | `HOSTNAME` | string | Public hostname; used as cookie `Domain` outside development. |
-| `REDIS_HOST`, `REDIS_PORT` | string, string/int | Redis endpoint, DB 0 hard-coded. |
+| `REDIS_URL` | string | `redis://` or `rediss://` endpoint with host, DB 0 only; no query/fragment; outside development requires `rediss` plus credentials. Redacted in logs and `Debug`. |
+| `REDIS_RECORD_SECRET` | optional string | Root secret for token records and pending cookies. Absent = ephemeral per-process secret (records/cookies invalidate on restart); present = stable across restarts and replicas. |
 | `VAULT_URL` | string | Vault base URL. |
-| `CUSTOM_VAULT_CA` | optional string/path | Extra PEM CA merged into the embedded root store for Vault. |
+| `VAULT_CA` | optional string/path | Inline PEM or path to a mounted PEM file, merged into the embedded root store for Vault. Absent/`null` = default trust. `CUSTOM_VAULT_CA` is not an alias. |
+| `REDIS_CA` | optional string/path | Inline PEM or path to a mounted PEM file for both Redis clients. Absent/`null` = default trust; present = the supplied CA **replaces** the default roots (hostname verification stays on). |
 | `AUTH_ISSUER` | string | OIDC issuer; discovery at `<issuer>/.well-known/openid-configuration`. |
 | `AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET` | string | Confidential OIDC client credentials. |
 | `AUTH_USERNAME_FIELD` | string | Userinfo claim used as display name and certificate CN. |
 | `AUTH_GROUPS_FIELD` | string | Userinfo claim holding the groups list. |
+| `ISSUE_LIMIT_PER_HOUR` | positive integer | Per-subject issuance budget: maximum download attempts in one fixed window. |
+| `ISSUE_WINDOW_SECS` | positive integer | Fixed window length in seconds for `ISSUE_LIMIT_PER_HOUR`. |
+| `TRUST_PROXY` | optional boolean | When `true`, only the first `X-Forwarded-For` hop is the client address; default `false` uses the socket peer. |
 
 ### 2.2 `config/vsm/vpn_group_mapping.json`
 
@@ -63,7 +68,7 @@ List of objects; each field is required.
 
 ### 2.3 Startup validation (fail fast)
 
-- every required key present and non-empty; `REDIS_PORT` parses as a port; `AUTH_ISSUER` is an absolute URL;
+- every required key present and non-empty; `REDIS_URL` validates scheme, host, DB 0 and no query/fragment; `AUTH_ISSUER` is an absolute URL;
 - every mapping has all seven fields;
 - **no two mappings share a `vpn_server`** — startup aborts on a duplicate;
 - `SESSION_SECRET` non-empty; >= 32 bytes outside development;
@@ -127,14 +132,14 @@ Invalid metadata is rejected before rendering. The multi-line exemption applies 
 
 **`GET /api/whoami`** — Valid session: `200 application/json`, body `{"username":"<username>","vpn_servers":["..."]}`, listing exactly the authorized servers. Unauthenticated: `401 {"error-message":"Not Authenticated"}`. Missing groups claim: `500` well-formed JSON with the misconfiguration message.
 
-**`POST /api/servers/{server}`** — Form-encoded `csrf_token`. Valid session + CSRF + authorization: `200`, `Content-Type: text/plain`, `Content-Disposition: attachment; filename="<server>.ovpn"`. Unauthenticated: `401`, empty body. Denied or unknown server: `403` error page, and **no Vault call**. Missing groups claim: `500`. Vault failure: `502` generic error page, details logged only.
+**`POST /api/servers/{server}`** — Form-encoded `csrf_token`. Valid session + CSRF + authorization: `200`, `Content-Type: text/plain`, `Content-Disposition: attachment; filename="<server>.ovpn"`. Unauthenticated: `401`, empty body. Denied or unknown server: `403` error page, and **no Vault call**. Missing groups or subject claim: `500`. Over the per-subject issuance quota: `429` HTML error page with `Retry-After` seconds, and **no Vault call**. Limiter failure: `500`, fail closed, and **no Vault call**. Vault failure: `502` generic error page, details logged only. Successful issuance logs `sub`, `client_ip`, `server`, and `username`; tokens and cookies are never logged.
 
 ## 4. Session and state contract
 
 - **Cookie:** name `session`; signed with HMAC-SHA256 keyed by a key derived from `SESSION_SECRET` (HKDF-SHA256); contains only a 32-char lowercase hex UUID. Attributes: `HttpOnly`, `SameSite=Strict`, `Path=/`, `Secure` outside development, `Domain=HOSTNAME` outside development. No token material in the browser.
-- **Token record:** Redis key `<uuid>` → JSON with `access_token`, `expires_at`, `userinfo`, `csrf_token`. No long-lived token in the cookie.
+- **Token record:** Redis key `<uuid>` → versioned JSON envelope with an HMAC-SHA256 tag over context (version + UUID), UUID and body, and an AES-256-GCM-encrypted body containing `access_token`, `expires_at`, `userinfo`, `csrf_token`. The AEAD key is the encryption half of the `cookie::Key` derived from `REDIS_RECORD_SECRET` (or a random per-process secret); the HMAC key uses a separate HKDF label. Malformed, legacy plaintext, tampered, relocated or undecryptable records fail closed. No long-lived token in the cookie.
 - **Expiry:** a session is valid only if the cookie has a UUID, Redis holds the key, and `expires_at > now` (strict). The record is stored with `EX = expires_at - now` and also checked at read time; expired keys are deleted on read. No sliding renewal and no refresh-token use.
-- **Pending login:** Redis key `oidc:<random>` with a 10-minute TTL; one-time use; removed on callback. The random id is carried in a short-lived signed cookie.
+- **Pending login:** no Redis key and no `oidc:*` writes. The complete login (`state`, `nonce`, `pkce_verifier`, `issued_at`) is serialized into an AES-256-GCM encrypted `oidc_pending` private cookie with a browser `Max-Age` of 600 seconds. The callback decrypts it with the shared provider's key (the cookie jar binds AEAD to the cookie name), compares `state` in constant time, rejects `issued_at` older than 600 seconds or in the future, and rejects replayed state in process memory. `SESSION_SECRET` still signs the `session` cookie only.
 - **CSRF:** random token issued at login and stored in the token record; embedded in portal forms; compared in constant time. SameSite=Strict is defense in depth, not the primary control.
 
 ## 5. Authorization contract
@@ -164,9 +169,10 @@ authorized(server, groups, mappings) =
 - Authenticate with `POST /v1/auth/{vault_jwt_path}/login`, body `{"role":"<vault_jwt_role>","jwt":"<access_token>"}`; use `auth.client_token` on subsequent calls.
 - Read KV v2 metadata with `GET /v1/{vault_metadata_mountpoint}/data/{vault_metadata_path}`; use `data.data`.
 - Issue certificate with `POST /v1/{vault_pki_mountpoint}/issue/client`, body `{"common_name":"<username>"}`; role `client` is implicit in the path.
-- Certificate TTL is governed by the Vault role (`max_ttl` 8 h in the reference stack), not the app.
-- TLS verification enabled outside development; `CUSTOM_VAULT_CA` merged into the embedded root store.
-- Vault least privilege (reference OpenTofu configuration): JWT role bound to audience `vsm` and group `/example`; policy grants issue on `vpn/devel/issue/client` and read/list on `vpnmeta/data/develmeta`.
+- Certificate TTL is governed by the Vault role (`max_ttl` 8 h in the reference stack), not the app. Issuance sets `no_store = true`; the reference role issues RSA-4096 by default and P-256 EC when `client_key_type = "ec"` is selected.
+- JWT role tokens are bounded: `token_ttl` 60 s, `token_max_ttl` 120 s, `token_num_uses` 2; one login covers exactly the three calls of a single issuance.
+- TLS verification enabled outside development; `VAULT_CA` (inline PEM or mounted file path) is merged into the embedded root store for Vault requests. Unset/`null` leaves the default roots in place. The former `CUSTOM_VAULT_CA` key is not read.
+- Vault least privilege (reference OpenTofu configuration): JWT role bound to audience `vsm` and group `/example`; policy grants issue on `vpn/devel/issue/client` and read on `vpnmeta/data/develmeta` (no `list`).
 - Vault is contacted **only after authorization succeeds**.
 
 ## 8. Profile rendering contract
@@ -209,6 +215,9 @@ remote-cert-tls server
 | Provider returned no token | `/auth/callback` | `302` | `Location: /`, no session |
 | Missing groups claim | `/` | `500` | HTML error page |
 | Missing groups claim | APIs | `500` | well-formed JSON error |
+| Missing subject claim | `POST /api/servers/{s}` | `500` | well-formed JSON error; no Vault call |
+| Over per-subject issuance quota | `POST /api/servers/{s}` | `429` | HTML error page, `Retry-After: <seconds>`; no Vault call |
+| Issuance limiter unavailable | `POST /api/servers/{s}` | `500` | HTML error page; fail closed, no Vault call |
 | Denied or unknown server | `POST /api/servers/{s}` | `403` | HTML error page |
 | Invalid CSRF token | state-changing POST | `403` | route-appropriate error |
 | Vault/KV/PKI failure | `POST /api/servers/{s}` | `502` | generic HTML error; details in log |
@@ -220,6 +229,7 @@ remote-cert-tls server
 - Config is mounted at `/app/config/vsm`; template/static overrides at `/app/templates` and `/app/static`.
 - Compose layering unchanged: `docker-compose-common.yml` plus either `docker-compose-e2e.yml` (VSM + HAProxy) or `docker-compose-integration.yml` (HAProxy only, tests on host). HAProxy routes by `Host`; only e2e has a `vsm` backend.
 - Bootstrap order unchanged: Redis → Keycloak → Vault → OpenTofu → VSM → tests.
+- Redis is unpublished on a private compose network, runs with protected mode, and defines ACL user `vsm` with `+@read +@write +@scripting` (scripting is required by the Lua rate limiter). Production must use `rediss://` with the `vsm` credentials and TLS; development fixture credentials are placeholders only. `REDIS_CA` accepts an inline PEM certificate or a path to a mounted PEM file and is resolved once for both the session store and the issuance limiter: when set it **replaces** the default roots (only that CA is trusted), while unset/`null` uses default trust; hostname verification is always enabled. Logs and `Debug` never contain userinfo or secrets.
 - Working base is the upstream tree at SHA `8ea0424d5e0b95e9e4f693582e7e84900dba4de3`; Compose/HAProxy/OpenTofu/templates/test suites are edited in place, not recreated from prose.
 
 ## 11. Verification contract
@@ -254,6 +264,8 @@ remote-cert-tls server
 
 **Owner decisions:** Rust; static scratch image; memory safety; full clean-up (§12 is authoritative); modify the upstream tree at SHA `8ea0424d5e0b95e9e4f693582e7e84900dba4de3` in place.
 
+- 2026-11-27 (approved): `REDIS_URL` replaces `REDIS_HOST`/`REDIS_PORT` with strict validation and redacted logging; `REDIS_RECORD_SECRET` is optional — configured secrets keep records and pending cookies valid across restarts, while the ephemeral secret invalidates them on restart.
+- 2026-11-27 (approved): one `SessionCrypto` provider derives a shared 64-byte `cookie::Key` from that secret (or random bytes); its encryption half is both the Redis AES-256-GCM key and the `PrivateCookieJar<PendingCookieKey>` key. A separate HKDF label derives the Redis envelope HMAC key; `SESSION_SECRET` and the signed `session` cookie are unchanged. Redis records are authenticated/encrypted and fail closed; pending logins live only in the encrypted short-lived `oidc_pending` cookie, with no `oidc:*` Redis keys and no store operations before authentication.
 - 2026-11-26: §3.3 amended — the session UUID rotates on every successful login and the previous session is invalidated (Tier 2 audit finding #8). UUID reuse is prohibited.
 
 **Implementation calls (not owner approvals):**
@@ -261,8 +273,11 @@ remote-cert-tls server
 - axum + tokio with thin explicit modules; `openidconnect` 4; rustls with `ring` and embedded roots.
 - Per-session CSRF token in Redis; session check before CSRF check on logout.
 - `502` for Vault and IdP discovery failures; `401` for all callback verification failures; "no token" keeps `302 /`.
-- `CUSTOM_VAULT_CA` keeps the upstream inline-PEM form; a value that is not PEM is treated as a path to a mounted PEM file. If the issuer also needs custom trust, add a separate key.
+- ~~`CUSTOM_VAULT_CA` keeps the upstream inline-PEM form; a value that is not PEM is treated as a path to a mounted PEM file. If the issuer also needs custom trust, add a separate key.~~ Superseded by the 2026-11-30 decision below.
+- 2026-11-30 (approved): `CUSTOM_VAULT_CA` is renamed to `VAULT_CA` with no alias, and `REDIS_CA` is added. Both keys accept inline PEM or a mounted file path (non-PEM values are paths) and are validated once at startup; unset/`null` means default trust. `VAULT_CA` is merged into Vault's root store, while `REDIS_CA` replaces the default roots for both Redis clients. The shipped fixtures declare both keys as `null`. No CI/CD, image-builder, or Terraform changes were part of this decision.
 - Debug logs include only non-secret metadata fields (`hostname`, `port`, `protocol`, `cipher`, `digest`, `server_dn`); CA blobs, `server_tls_key`, issued keys, and tokens are never logged.
 - Keep the black-box HTTP scenarios and Cypress as the verification suites; the HTTP scenarios are now implemented as the Rust integration suite in `tests/integration.rs`.
 
-**Deferred, not in scope:** PGP/S-MIME profile encryption (#3), event windows (#53), mapping restructure for performance (#2), release-tag builds (#6), dependency CVE backlog (#61–65), rate limiting, download auditing, and profile encryption beyond TLS.
+**Deferred, not in scope:** PGP/S-MIME profile encryption (#3), event windows (#53), mapping restructure for performance (#2), release-tag builds (#6), dependency CVE backlog (#61–65), and profile encryption beyond TLS.
+
+- 2026-11-30 (approved): per-subject issuance rate limiting and download auditing are in scope (F-04). Downloads consume one unit of `ISSUE_LIMIT_PER_HOUR` per `ISSUE_WINDOW_SECS` fixed window, keyed by `vsm:issue:<hex(sha256(sub))>` in Redis DB 0; denied attempts are counted too, and limiter errors fail closed. Each attempt is audited in the log with `sub`, `client_ip`, `server`, and `username` (never tokens or cookies). `TRUST_PROXY` defaults to `false`; when enabled, only the first `X-Forwarded-For` hop is used.
