@@ -45,14 +45,16 @@ impl RedisEndpoint {
     /// store is used and hostname verification stays enabled in both cases.
     pub fn client(&self, ca_pem: Option<&str>) -> Result<redis::Client> {
         match ca_pem {
-            Some(pem) => Ok(redis::Client::build_with_tls(
+            Some(pem) => redis::Client::build_with_tls(
                 self.connection_url().as_str(),
                 redis::TlsCertificates {
                     root_cert: Some(pem.as_bytes().to_vec()),
                     client_tls: None,
                 },
-            )?),
-            None => Ok(redis::Client::open(self.connection_url().as_str())?),
+            )
+            .map_err(|_| anyhow::anyhow!("failed to build the Redis TLS client")),
+            None => redis::Client::open(self.connection_url().as_str())
+                .map_err(|_| anyhow::anyhow!("failed to open the Redis client")),
         }
     }
 
@@ -219,8 +221,8 @@ fn parse_app_config(raw: &Map<String, Value>) -> Result<AppConfig> {
         redis_endpoint: redis_endpoint(raw, is_development)?,
         record_secret: optional_string(raw, "REDIS_RECORD_SECRET")?,
         vault_url: absolute_url(raw, "VAULT_URL", !is_development)?,
-        vault_ca: optional_string(raw, "VAULT_CA")?,
-        redis_ca: optional_string(raw, "REDIS_CA")?,
+        vault_ca: optional_ca_string(raw, "VAULT_CA")?,
+        redis_ca: optional_ca_string(raw, "REDIS_CA")?,
         auth_issuer: absolute_url(raw, "AUTH_ISSUER", !is_development)?,
         auth_client_id: required_string(raw, "AUTH_CLIENT_ID")?,
         auth_client_secret: required_string(raw, "AUTH_CLIENT_SECRET")?,
@@ -276,6 +278,20 @@ fn optional_string(raw: &Map<String, Value>, key: &str) -> Result<Option<String>
     match raw.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(_) => bail!("key `{key}` must be a string"),
+    }
+}
+
+/// Optional CA values treat an absent key as default trust, but an explicitly
+/// configured empty value is a mistake: silently ignoring it would fail open.
+/// The error names only the key so no configured value is echoed.
+fn optional_ca_string(raw: &Map<String, Value>, key: &str) -> Result<Option<String>> {
+    match raw.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) if text.trim().is_empty() => {
+            bail!("key `{key}` must not be empty")
+        }
         Some(Value::String(text)) => Ok(Some(text.clone())),
         Some(_) => bail!("key `{key}` must be a string"),
     }
@@ -511,6 +527,35 @@ mod tests {
         let (config, _) = load(&app_path, &mappings_path).expect("legacy key is ignored");
         assert_eq!(config.vault_ca, None);
         assert_eq!(config.redis_ca, None);
+    }
+
+    #[test]
+    fn config_rejects_empty_ca_values() {
+        for key in ["VAULT_CA", "REDIS_CA"] {
+            for (label, value) in [("empty", ""), ("whitespace", "   ")] {
+                let app = REFERENCE_APP.replace(
+                    "\"SESSION_SECRET\": \"itsasecret\"",
+                    &format!("\"SESSION_SECRET\": \"itsasecret\",\n        \"{key}\": \"{value}\""),
+                );
+                let (app_path, mappings_path) = write_fixtures(
+                    &format!("empty-{}-{}", key.to_lowercase(), label),
+                    &app,
+                    REFERENCE_MAPPINGS,
+                );
+                let error =
+                    load(&app_path, &mappings_path).expect_err("empty CA values are rejected");
+                let message = format!("{error:#}");
+                assert!(message.contains(key), "error must name `{key}`: {message}");
+                assert!(
+                    message.contains("must not be empty"),
+                    "unexpected error: {message}"
+                );
+                assert!(
+                    !message.contains(&format!("\"{key}\": \"{value}\"")),
+                    "error echoes the CA value: {message}"
+                );
+            }
+        }
     }
 
     const REFERENCE_APP: &str = r#"{
@@ -800,6 +845,28 @@ mod tests {
             result.is_ok(),
             "a validated custom CA must build a rediss client: {:?}",
             result.err()
+        );
+    }
+
+    #[test]
+    fn redis_client_build_error_drops_ca_material() {
+        const SENTINEL: &str = "REDIS_CA_SECRET_SENTINEL";
+        let endpoint = RedisEndpoint::for_tests("rediss://user:pass@example.com:6379/0");
+        let pem = format!(
+            "-----BEGIN CERTIFICATE-----\n{SENTINEL}\n-----END CERTIFICATE-----\n"
+        );
+
+        let error = endpoint
+            .client(Some(&pem))
+            .expect_err("an invalid CA PEM is rejected");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(SENTINEL),
+            "error echoes CA material: {message}"
+        );
+        assert!(
+            message.contains("failed to build the Redis TLS client"),
+            "unexpected error: {message}"
         );
     }
 

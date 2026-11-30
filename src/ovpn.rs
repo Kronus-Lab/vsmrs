@@ -265,11 +265,28 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn stub_certificate() -> Certificate {
+        rsa_certificate()
+    }
+
+    /// The reference stack's default leaf key: RSA 4096.
+    pub(crate) fn rsa_certificate() -> Certificate {
         Certificate {
             certificate: "-----BEGIN CERTIFICATE-----\nstub-cert\n-----END CERTIFICATE-----"
                 .to_owned(),
-            private_key: "-----BEGIN PRIVATE KEY-----\nstub-key\n-----END PRIVATE KEY-----"
+            private_key:
+                "-----BEGIN RSA PRIVATE KEY-----\nstub-rsa-key\n-----END RSA PRIVATE KEY-----"
+                    .to_owned(),
+        }
+    }
+
+    /// The EC P-256 leaf key produced when `client_key_type = "ec"`.
+    pub(crate) fn ec_certificate() -> Certificate {
+        Certificate {
+            certificate: "-----BEGIN CERTIFICATE-----\nstub-ec-cert\n-----END CERTIFICATE-----"
                 .to_owned(),
+            private_key:
+                "-----BEGIN EC PRIVATE KEY-----\nstub-ec-key\n-----END EC PRIVATE KEY-----"
+                    .to_owned(),
         }
     }
 }
@@ -361,12 +378,35 @@ mod tests {
             "<key>",
             "<tls-crypt>",
             "-----BEGIN CERTIFICATE-----\nstub-cert\n-----END CERTIFICATE-----",
-            "-----BEGIN PRIVATE KEY-----\nstub-key\n-----END PRIVATE KEY-----",
+            "-----BEGIN RSA PRIVATE KEY-----\nstub-rsa-key\n-----END RSA PRIVATE KEY-----",
         ] {
             assert!(
                 body.contains(expected),
                 "rendered profile must contain {expected:?}: {body}"
             );
         }
+    }
+
+    #[test]
+    fn renders_rsa_4096_private_key_verbatim() {
+        let metadata = parse_metadata(&test_support::reference_metadata_json())
+            .expect("reference metadata parses");
+
+        let body = render(&metadata, &test_support::rsa_certificate()).expect("RSA leaf renders");
+
+        assert!(body.contains("<key>\n-----BEGIN RSA PRIVATE KEY-----\n"));
+        assert!(body.contains("-----END RSA PRIVATE KEY-----\n</key>"));
+    }
+
+    #[test]
+    fn renders_ecdsa_p256_private_key_verbatim() {
+        let metadata = parse_metadata(&test_support::reference_metadata_json())
+            .expect("reference metadata parses");
+
+        let body = render(&metadata, &test_support::ec_certificate()).expect("EC leaf renders");
+
+        assert!(body.contains("<key>\n-----BEGIN EC PRIVATE KEY-----\n"));
+        assert!(body.contains("-----END EC PRIVATE KEY-----\n</key>"));
+        assert!(body.contains("-----BEGIN CERTIFICATE-----\nstub-ec-cert"));
     }
 }

@@ -13,6 +13,8 @@ pub enum AppError {
     MissingGroups,
     BadCsrf,
     BadState,
+    MissingSubject,
+    TooManyRequests,
     Upstream,
     Internal,
 }
@@ -26,6 +28,8 @@ impl AppError {
             AppError::MissingGroups => StatusCode::INTERNAL_SERVER_ERROR,
             AppError::BadCsrf => StatusCode::FORBIDDEN,
             AppError::BadState => StatusCode::UNAUTHORIZED,
+            AppError::MissingSubject => StatusCode::INTERNAL_SERVER_ERROR,
+            AppError::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             AppError::Upstream => StatusCode::BAD_GATEWAY,
             AppError::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
@@ -41,6 +45,10 @@ impl AppError {
             }
             AppError::BadCsrf => "Invalid CSRF token",
             AppError::BadState => "Invalid state",
+            AppError::MissingSubject => {
+                "Application not configured correctly. Missing subject in claim"
+            }
+            AppError::TooManyRequests => "Too many issuance requests",
             AppError::Upstream => "Upstream error",
             AppError::Internal => "Internal server error",
         }
