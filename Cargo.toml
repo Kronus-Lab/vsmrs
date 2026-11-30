@@ -9,13 +9,15 @@ license = "Apache-2.0"
 anyhow = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["macros", "form"] }
-axum-extra = { version = "0.10", features = ["cookie", "cookie-signed"] }
-cookie = { version = "0.18", features = ["signed"] }
+axum-extra = { version = "0.10", features = ["cookie", "cookie-signed", "cookie-private"] }
+cookie = { version = "0.18.3", features = ["private", "signed"] }
+aes-gcm = "0.10"
+hmac = "0.12"
 hex = "0.4"
 hkdf = "0.12"
 minijinja = "3.1"
 rand = "0.9"
-redis = { version = "0.32", features = ["tokio-comp"] }
+redis = { version = "0.32", features = ["tokio-comp", "tls-rustls", "tokio-rustls-comp"] }
 rust-embed = { version = "8.14", features = ["debug-embed"] }
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

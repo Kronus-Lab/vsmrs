@@ -1,10 +1,10 @@
 //! Vault JWT/KV/PKI client used by the download handler.
 //!
 //! One `reqwest::Client` is built per app state with an explicit trust store:
-//! the embedded webpki roots, optionally extended by `CUSTOM_VAULT_CA` (inline
-//! PEM or a path to a mounted PEM file). The system store is never consulted,
-//! which is what lets the binary run in `FROM scratch`. Verification is
-//! disabled only for development.
+//! the embedded webpki roots, optionally extended by `VAULT_CA` (inline PEM or
+//! a path to a mounted PEM file, via the shared config resolver). The system
+//! store is never consulted, which is what lets the binary run in `FROM
+//! scratch`. Verification is disabled only for development.
 
 use std::time::Duration;
 
@@ -31,31 +31,21 @@ pub struct VaultClient {
 impl VaultClient {
     /// Builds the HTTP client with embedded roots plus an optional custom CA.
     ///
-    /// The CA value is deliberately never logged: it may be an inline PEM
-    /// blob. Only a static trust-source line is emitted.
-    pub fn new(base_url: Url, custom_ca: Option<&str>, verify: bool) -> Result<Self> {
+    /// `ca` is the raw `VAULT_CA` value: inline PEM or a path to a PEM file.
+    /// The shared resolver validates it and never echoes its contents in an
+    /// error. Only a static trust-source line is logged.
+    pub fn new(base_url: Url, ca: Option<&str>, verify: bool) -> Result<Self> {
         let _ = rustls::crypto::ring::default_provider().install_default();
 
         let mut roots = rustls::RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        if let Some(ca) = custom_ca {
-            // An inline PEM is identified by its BEGIN marker; anything else
-            // is a path to a mounted PEM file.
-            let pem = if ca.contains("-----BEGIN ") {
-                ca.to_owned()
-            } else {
-                std::fs::read_to_string(ca).context("failed to read the custom Vault CA file")?
-            };
-            let mut added = false;
+        if let Some(pem) = crate::config::ca_pem(ca)? {
             for certificate in rustls_pemfile::certs(&mut pem.as_bytes()) {
-                let certificate = certificate.context("invalid PEM in the custom Vault CA")?;
+                let certificate =
+                    certificate.map_err(|_| anyhow::anyhow!("invalid PEM in the custom CA"))?;
                 roots
                     .add(certificate)
-                    .context("failed to add the custom Vault CA to the root store")?;
-                added = true;
-            }
-            if !added {
-                bail!("the configured custom Vault CA contains no PEM certificates");
+                    .context("failed to add the custom CA to the root store")?;
             }
         }
 
@@ -82,7 +72,7 @@ impl VaultClient {
 
         tracing::debug!(
             verify,
-            custom_ca_configured = custom_ca.is_some(),
+            custom_ca_configured = ca.is_some(),
             "Vault client built with embedded webpki roots"
         );
 
@@ -328,6 +318,49 @@ mod tests {
         server.verify().await;
     }
 
+    /// The app renders whatever key type Vault returns; both supported leaf
+    /// types must survive the client parse unchanged.
+    #[tokio::test]
+    async fn issue_certificate_accepts_ecdsa_p256_and_rsa_4096_pem() {
+        let cases = [
+            (
+                "ecdsa-p256",
+                "-----BEGIN CERTIFICATE-----\nec-cert\n-----END CERTIFICATE-----",
+                "-----BEGIN EC PRIVATE KEY-----\nec-key\n-----END EC PRIVATE KEY-----",
+            ),
+            (
+                "rsa-4096",
+                "-----BEGIN CERTIFICATE-----\nrsa-cert\n-----END CERTIFICATE-----",
+                "-----BEGIN RSA PRIVATE KEY-----\nrsa-key\n-----END RSA PRIVATE KEY-----",
+            ),
+        ];
+        for (label, certificate, private_key) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/vpn/devel/issue/client"))
+                .and(header("X-Vault-Token", "client-token-123"))
+                .and(body_json(json!({ "common_name": "testuser" })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "certificate": certificate,
+                        "private_key": private_key
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let issued = client(&server)
+                .issue_certificate("client-token-123", &mapping(), "testuser")
+                .await
+                .unwrap_or_else(|error| panic!("{label} issuance succeeds: {error:#}"));
+
+            assert_eq!(issued.certificate, certificate, "{label} certificate");
+            assert_eq!(issued.private_key, private_key, "{label} private key");
+            server.verify().await;
+        }
+    }
+
     /// A 307/308 login response must fail locally. Following it would replay
     /// the JWT body to whatever origin the redirect names.
     #[tokio::test]
@@ -477,6 +510,21 @@ mod tests {
     }
 
     #[test]
+    fn vault_client_accepts_inline_ca_via_shared_resolver() {
+        let value = format!("  \n{TEST_CA_PEM}\n  ");
+        VaultClient::new(test_url(), Some(&value), true)
+            .expect("whitespace-wrapped inline PEM resolves through the shared helper");
+    }
+
+    #[test]
+    fn vault_client_accepts_ca_path_with_surrounding_whitespace() {
+        let file = TempCaFile::new("padded-path", TEST_CA_PEM);
+        let value = format!("\n  {} \n", file.path());
+        VaultClient::new(test_url(), Some(&value), true)
+            .expect("the shared resolver trims the configured path before reading it");
+    }
+
+    #[test]
     fn custom_ca_file_with_valid_pem_builds_verified_client() {
         let file = TempCaFile::new("valid", TEST_CA_PEM);
         VaultClient::new(test_url(), Some(file.path()), true)
@@ -491,19 +539,22 @@ mod tests {
             .err()
             .expect("a nonexistent CA path is rejected");
         assert!(
-            format!("{error:#}").contains("failed to read the custom Vault CA file"),
+            format!("{error:#}").contains("failed to read the custom CA file"),
             "unexpected error: {error:#}"
         );
     }
 
     #[test]
     fn invalid_custom_ca_pem_is_rejected() {
-        let file = TempCaFile::new("invalid", "this is not a PEM certificate\n");
+        let file = TempCaFile::new(
+            "invalid",
+            "-----BEGIN CERTIFICATE-----\nnot-base64!\n-----END CERTIFICATE-----\n",
+        );
         let error = VaultClient::new(test_url(), Some(file.path()), true)
             .err()
             .expect("an invalid PEM file is rejected");
         assert!(
-            format!("{error:#}").contains("custom Vault CA"),
+            format!("{error:#}").contains("invalid PEM in the custom CA"),
             "unexpected error: {error:#}"
         );
     }
@@ -515,7 +566,7 @@ mod tests {
             .err()
             .expect("a PEM file with no certificates is rejected");
         assert!(
-            format!("{error:#}").contains("contains no PEM certificates"),
+            format!("{error:#}").contains("the configured custom CA contains no PEM certificates"),
             "unexpected error: {error:#}"
         );
     }

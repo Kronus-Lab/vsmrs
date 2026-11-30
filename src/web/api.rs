@@ -1,8 +1,8 @@
 //! API handlers.
 
 use axum::body::Body;
-use axum::extract::{Form, Json, Path, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{ConnectInfo, Extension, Form, Json, Path, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum_extra::extract::cookie::SignedCookieJar;
 use serde::Deserialize;
@@ -13,6 +13,7 @@ use tracing::debug;
 use crate::authz::{authorized, authorized_servers};
 use crate::config::Mapping;
 use crate::error::{ApiError, AppError, PageError};
+use crate::ratelimit::Decision;
 use crate::session::is_expired;
 use crate::state::AppState;
 
@@ -76,6 +77,8 @@ pub async fn download(
     Path(server): Path<String>,
     State(state): State<AppState>,
     jar: SignedCookieJar,
+    headers: HeaderMap,
+    peer: Option<Extension<ConnectInfo<std::net::SocketAddr>>>,
     Form(form): Form<CsrfForm>,
 ) -> Response {
     let Some(cookie) = jar.get("session") else {
@@ -123,15 +126,68 @@ pub async fn download(
         return PageError(AppError::Forbidden).into_response();
     };
 
-    let profile =
-        match assemble_profile(&state, &record.access_token, mapping, &username, &server).await {
-            Ok(profile) => profile,
-            Err(error) => {
-                // Details go to the log only; the client gets a generic 502.
-                tracing::warn!(%error, "failed to assemble the VPN profile");
-                return PageError(AppError::Upstream).into_response();
-            }
-        };
+    let client_ip = client_ip(
+        peer.as_ref().map(|Extension(info)| info),
+        &headers,
+        state.config.trust_proxy,
+    );
+    // The subject scopes the per-user issuance budget; without one the request
+    // cannot be attributed, so it fails closed before any Vault call.
+    let Some(sub) = record
+        .userinfo
+        .get("sub")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+    else {
+        return ApiError(AppError::MissingSubject).into_response();
+    };
+    match state.limiter.try_consume(&sub).await {
+        Ok(Decision::Allowed) => {}
+        Ok(Decision::RateLimited { retry_after_secs }) => {
+            tracing::warn!(
+                sub,
+                client_ip = %client_ip,
+                server = %server,
+                username = %username,
+                "issuance quota exhausted"
+            );
+            let mut response = PageError(AppError::TooManyRequests).into_response();
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(retry_after_secs));
+            return response;
+        }
+        Err(error) => {
+            // Fail closed: an unavailable limiter must not allow unchecked issuance.
+            tracing::warn!(
+                %error,
+                sub,
+                server = %server,
+                username = %username,
+                "issuance limiter unavailable"
+            );
+            return ApiError(AppError::Internal).into_response();
+        }
+    }
+
+    let profile = match assemble_profile(
+        &state,
+        &record.access_token,
+        mapping,
+        &username,
+        &server,
+        &sub,
+        &client_ip,
+    )
+    .await
+    {
+        Ok(profile) => profile,
+        Err(error) => {
+            // Details go to the log only; the client gets a generic 502.
+            tracing::warn!(%error, "failed to assemble the VPN profile");
+            return PageError(AppError::Upstream).into_response();
+        }
+    };
 
     // Escape quotes and backslashes so a configured server name cannot break
     // out of the quoted filename. `HeaderValue` still rejects control bytes.
@@ -153,6 +209,8 @@ async fn assemble_profile(
     mapping: &Mapping,
     username: &str,
     server: &str,
+    sub: &str,
+    client_ip: &str,
 ) -> anyhow::Result<String> {
     let client_token = state.vault.jwt_login(access_token, mapping).await?;
     let metadata = state.vault.read_metadata(&client_token, mapping).await?;
@@ -160,8 +218,29 @@ async fn assemble_profile(
         .vault
         .issue_certificate(&client_token, mapping, username)
         .await?;
-    tracing::info!(username, server, "issued VPN profile");
+    tracing::info!(sub, client_ip, username, server, "issued VPN profile");
     crate::ovpn::render(&metadata, &certificate)
+}
+
+/// Resolves the caller's address. Only the first `X-Forwarded-For` hop is used,
+/// and only when `TRUST_PROXY=true`; otherwise the socket peer wins. The header
+/// is never trusted by default because a client can forge it.
+fn client_ip(
+    peer: Option<&ConnectInfo<std::net::SocketAddr>>,
+    headers: &HeaderMap,
+    trust_proxy: bool,
+) -> String {
+    if trust_proxy {
+        if let Some(first) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').map(str::trim).find(|hop| !hop.is_empty()))
+        {
+            return first.to_owned();
+        }
+    }
+    peer.map(|ConnectInfo(address)| address.to_string())
+        .unwrap_or_else(|| "unknown".to_owned())
 }
 
 fn unix_now() -> f64 {
@@ -219,16 +298,22 @@ mod tests {
             session_secret: TEST_SESSION_SECRET.to_owned(),
             env: "development".to_owned(),
             hostname: TEST_HOSTNAME.to_owned(),
-            redis_host: "localhost".to_owned(),
-            redis_port: 6379,
+            redis_endpoint: crate::config::RedisEndpoint::for_tests("redis://localhost:6379/0"),
+            record_secret: None,
             vault_url: url::Url::parse(vault_url).expect("valid url"),
-            custom_vault_ca: None,
+            vault_ca: None,
+            redis_ca: None,
             auth_issuer: url::Url::parse("http://kc.local.kronus.network/realms/devel")
                 .expect("valid url"),
             auth_client_id: "vsm".to_owned(),
             auth_client_secret: "devel1234".to_owned(),
             auth_username_field: "preferred_username".to_owned(),
             auth_groups_field: "groups".to_owned(),
+            issue_quota: crate::ratelimit::Quota {
+                limit: 10,
+                window_secs: 3600,
+            },
+            trust_proxy: false,
         }
     }
 
@@ -242,11 +327,35 @@ mod tests {
     }
 
     fn app(store: Arc<dyn SessionStore>, vault_url: &str) -> Router {
-        let config = test_config(vault_url);
+        app_with_limiter(
+            store,
+            vault_url,
+            Arc::new(crate::ratelimit::MemoryIssuanceLimiter::new(
+                crate::ratelimit::Quota {
+                    limit: 10,
+                    window_secs: 3600,
+                },
+            )),
+            false,
+        )
+    }
+
+    fn app_with_limiter(
+        store: Arc<dyn SessionStore>,
+        vault_url: &str,
+        limiter: Arc<dyn crate::ratelimit::IssuanceLimiter>,
+        trust_proxy: bool,
+    ) -> Router {
+        let mut config = test_config(vault_url);
+        config.trust_proxy = trust_proxy;
         let state = AppState {
+            crypto: Arc::new(crate::session::SessionCrypto::from_secret(
+                TEST_SESSION_SECRET.as_bytes(),
+            )),
             config: Arc::new(config.clone()),
             mappings: Arc::new(reference_mappings()),
             store,
+            limiter,
             oidc: Arc::new(OidcClient::from_parts(
                 url::Url::parse(
                     "http://kc.local.kronus.network/realms/devel/protocol/openid-connect/auth",
@@ -450,6 +559,64 @@ mod tests {
             .expect("handler responds")
     }
 
+    /// Sends a download with a real peer address, as `into_make_service` does.
+    async fn send_download_from(
+        router: Router,
+        cookie: &str,
+        server: &str,
+        forwarded_for: Option<&str>,
+    ) -> Response {
+        let body = serde_urlencoded::to_string(DownloadForm {
+            csrf_token: CSRF_TOKEN,
+        })
+        .expect("form body encodes");
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/servers/{server}"))
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+            .header(header::COOKIE, format!("session={cookie}"))
+            .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [192, 0, 2, 10],
+                12345,
+            ))));
+        if let Some(value) = forwarded_for {
+            request = request.header("X-Forwarded-For", value);
+        }
+        router
+            .oneshot(request.body(Body::from(body)).expect("valid request"))
+            .await
+            .expect("handler responds")
+    }
+
+    #[test]
+    fn client_ip_uses_first_forwarded_hop_only_when_trusted() {
+        use super::client_ip;
+        use axum::extract::ConnectInfo;
+        use axum::http::HeaderMap;
+
+        let peer = ConnectInfo(std::net::SocketAddr::from(([192, 0, 2, 10], 12345)));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-Forwarded-For",
+            "203.0.113.7, 198.51.100.9".parse().unwrap(),
+        );
+        assert_eq!(
+            client_ip(Some(&peer), &headers, true),
+            "203.0.113.7",
+            "only the first proxy hop is trusted"
+        );
+        assert_eq!(
+            client_ip(Some(&peer), &headers, false),
+            "192.0.2.10:12345",
+            "an untrusted header must not replace the peer"
+        );
+        assert_eq!(
+            client_ip(Some(&peer), &HeaderMap::new(), true),
+            "192.0.2.10:12345",
+            "no header falls back to the peer"
+        );
+    }
+
     /// Mounts the three Vault calls a successful download makes, all bound to
     /// the same mock server the router's `VaultClient` points at.
     async fn mount_vault_mock(server: &MockServer) {
@@ -517,7 +684,11 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let cookie = seed_download_session(
             &store,
-            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+            json!({
+                "sub": "subject-testuser",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
         )
         .await;
 
@@ -546,7 +717,11 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let cookie = seed_download_session(
             &store,
-            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+            json!({
+                "sub": "subject-testuser",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
         )
         .await;
 
@@ -584,7 +759,11 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let cookie = seed_download_session(
             &store,
-            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+            json!({
+                "sub": "subject-testuser",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
         )
         .await;
 
@@ -696,7 +875,11 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let cookie = seed_download_session(
             &store,
-            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+            json!({
+                "sub": "subject-testuser",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
         )
         .await;
 
@@ -733,7 +916,11 @@ mod tests {
         let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
         let cookie = seed_download_session(
             &store,
-            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+            json!({
+                "sub": "subject-testuser",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
         )
         .await;
 
@@ -766,6 +953,144 @@ mod tests {
             "body must be a rendered profile: {body}"
         );
         vault.verify().await;
+    }
+
+    #[tokio::test]
+    async fn download_over_quota_is_html_429_with_retry_after() {
+        let vault = MockServer::start().await;
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let cookie = seed_download_session(
+            &store,
+            json!({
+                "sub": "subject-alice",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
+        )
+        .await;
+        let limiter = Arc::new(crate::ratelimit::MemoryIssuanceLimiter::new(
+            crate::ratelimit::Quota {
+                limit: 0,
+                window_secs: 60,
+            },
+        ));
+
+        let response = send_download_from(
+            app_with_limiter(store, &vault.uri(), limiter.clone(), true),
+            &cookie,
+            "myserver",
+            Some("203.0.113.7, 198.51.100.9"),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        let retry_after = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .expect("Retry-After is present")
+            .parse::<u64>()
+            .expect("Retry-After is a number of seconds");
+        assert!((1..=60).contains(&retry_after));
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("text/html"),
+            "the quota response must render an HTML error page"
+        );
+        assert_eq!(
+            limiter.consumed("subject-alice"),
+            1,
+            "denial consumes quota"
+        );
+        assert!(
+            vault
+                .received_requests()
+                .await
+                .expect("requests are readable")
+                .is_empty(),
+            "a denied issuance must not reach Vault"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_missing_sub_is_500_json_without_vault() {
+        let vault = MockServer::start().await;
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let cookie = seed_download_session(
+            &store,
+            json!({ "preferred_username": "testuser", "groups": ["/example"] }),
+        )
+        .await;
+
+        let response = send_download(
+            app(store, &vault.uri()),
+            Some(&cookie),
+            "myserver",
+            CSRF_TOKEN,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/json")
+        );
+        let body = response_body(response).await;
+        let value: Value = serde_json::from_str(&body).expect("error body is well-formed JSON");
+        assert!(value.get("error-message").is_some());
+        assert!(
+            vault
+                .received_requests()
+                .await
+                .expect("requests are readable")
+                .is_empty(),
+            "a missing subject must not reach Vault"
+        );
+    }
+
+    #[tokio::test]
+    async fn download_limiter_failure_fails_closed() {
+        let vault = MockServer::start().await;
+        let store: Arc<dyn SessionStore> = Arc::new(MemoryStore::new());
+        let cookie = seed_download_session(
+            &store,
+            json!({
+                "sub": "subject-alice",
+                "preferred_username": "testuser",
+                "groups": ["/example"]
+            }),
+        )
+        .await;
+
+        let response = send_download(
+            app_with_limiter(
+                store,
+                &vault.uri(),
+                Arc::new(crate::ratelimit::FailingIssuanceLimiter),
+                false,
+            ),
+            Some(&cookie),
+            "myserver",
+            CSRF_TOKEN,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            vault
+                .received_requests()
+                .await
+                .expect("requests are readable")
+                .is_empty(),
+            "an unavailable limiter must not allow an unchecked issuance"
+        );
     }
 
     /// A record exists under the cookie's UUID, but the cookie was signed with
