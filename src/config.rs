@@ -852,9 +852,7 @@ mod tests {
     fn redis_client_build_error_drops_ca_material() {
         const SENTINEL: &str = "REDIS_CA_SECRET_SENTINEL";
         let endpoint = RedisEndpoint::for_tests("rediss://user:pass@example.com:6379/0");
-        let pem = format!(
-            "-----BEGIN CERTIFICATE-----\n{SENTINEL}\n-----END CERTIFICATE-----\n"
-        );
+        let pem = format!("-----BEGIN CERTIFICATE-----\n{SENTINEL}\n-----END CERTIFICATE-----\n");
 
         let error = endpoint
             .client(Some(&pem))
