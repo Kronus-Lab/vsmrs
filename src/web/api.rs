@@ -222,7 +222,8 @@ mod tests {
             redis_host: "localhost".to_owned(),
             redis_port: 6379,
             vault_url: url::Url::parse(vault_url).expect("valid url"),
-            custom_vault_ca: None,
+            vault_ca: None,
+            redis_ca: None,
             auth_issuer: url::Url::parse("http://kc.local.kronus.network/realms/devel")
                 .expect("valid url"),
             auth_client_id: "vsm".to_owned(),

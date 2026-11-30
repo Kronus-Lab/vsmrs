@@ -58,7 +58,7 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
     }
 
     // Never log the custom CA value: it may be an inline PEM blob.
-    let trust_source = if config.custom_vault_ca.is_some() {
+    let trust_source = if config.vault_ca.is_some() {
         "embedded webpki roots plus a configured custom Vault CA"
     } else {
         "embedded webpki roots"
@@ -95,7 +95,7 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
     let vault = Arc::new(
         VaultClient::new(
             config.vault_url.clone(),
-            config.custom_vault_ca.as_deref(),
+            config.vault_ca.as_deref(),
             !config.is_development(),
         )
         .context("failed to build Vault HTTP client")?,
