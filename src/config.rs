@@ -15,7 +15,7 @@ use url::Url;
 const MIN_PRODUCTION_SECRET_BYTES: usize = 32;
 
 /// Settings read from `config/vsm/app.json`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub session_secret: String,
     pub env: String,
@@ -23,7 +23,8 @@ pub struct AppConfig {
     pub redis_host: String,
     pub redis_port: u16,
     pub vault_url: Url,
-    pub custom_vault_ca: Option<String>,
+    pub vault_ca: Option<String>,
+    pub redis_ca: Option<String>,
     pub auth_issuer: Url,
     pub auth_client_id: String,
     pub auth_client_secret: String,
@@ -35,6 +36,28 @@ impl AppConfig {
     /// Whether the app runs in the development environment.
     pub fn is_development(&self) -> bool {
         self.env == "development"
+    }
+}
+
+/// Redacted `Debug`: secrets must never reach logs through a debug print.
+impl std::fmt::Debug for AppConfig {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AppConfig")
+            .field("session_secret", &"<redacted>")
+            .field("env", &self.env)
+            .field("hostname", &self.hostname)
+            .field("redis_host", &self.redis_host)
+            .field("redis_port", &self.redis_port)
+            .field("vault_url", &self.vault_url)
+            .field("vault_ca", &self.vault_ca.as_ref().map(|_| "<redacted>"))
+            .field("redis_ca", &self.redis_ca.as_ref().map(|_| "<redacted>"))
+            .field("auth_issuer", &self.auth_issuer)
+            .field("auth_client_id", &self.auth_client_id)
+            .field("auth_client_secret", &"<redacted>")
+            .field("auth_username_field", &self.auth_username_field)
+            .field("auth_groups_field", &self.auth_groups_field)
+            .finish()
     }
 }
 
@@ -123,7 +146,8 @@ fn parse_app_config(raw: &Map<String, Value>) -> Result<AppConfig> {
         redis_host: required_string(raw, "REDIS_HOST")?,
         redis_port,
         vault_url: absolute_url(raw, "VAULT_URL", !is_development)?,
-        custom_vault_ca: optional_string(raw, "CUSTOM_VAULT_CA")?,
+        vault_ca: optional_string(raw, "VAULT_CA")?,
+        redis_ca: optional_string(raw, "REDIS_CA")?,
         auth_issuer: absolute_url(raw, "AUTH_ISSUER", !is_development)?,
         auth_client_id: required_string(raw, "AUTH_CLIENT_ID")?,
         auth_client_secret: required_string(raw, "AUTH_CLIENT_SECRET")?,
@@ -179,6 +203,33 @@ fn optional_string(raw: &Map<String, Value>, key: &str) -> Result<Option<String>
     }
 }
 
+/// Resolves an optional custom CA from either inline PEM or a file path.
+///
+/// A trimmed value containing the certificate BEGIN marker is used as PEM;
+/// anything else is read from the filesystem. The PEM is validated before it
+/// is returned, and no error message includes the value or its contents.
+pub(crate) fn ca_pem(value: Option<&str>) -> Result<Option<String>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let value = value.trim();
+    let pem = if value.contains("-----BEGIN CERTIFICATE-----") {
+        value.to_owned()
+    } else {
+        std::fs::read_to_string(value).context("failed to read the custom CA file")?
+    };
+
+    let mut certificates = 0usize;
+    for certificate in rustls_pemfile::certs(&mut pem.as_bytes()) {
+        certificate.context("invalid PEM in the custom CA")?;
+        certificates += 1;
+    }
+    if certificates == 0 {
+        bail!("the configured custom CA contains no PEM certificates");
+    }
+    Ok(Some(pem))
+}
+
 fn absolute_url(raw: &Map<String, Value>, key: &str, require_https: bool) -> Result<Url> {
     let text = required_string(raw, key)?;
     let url = Url::parse(&text).with_context(|| format!("`{key}` is not a valid URL: `{text}`"))?;
@@ -198,6 +249,109 @@ fn absolute_url(raw: &Map<String, Value>, key: &str, require_https: bool) -> Res
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    /// The same self-signed EC CA used by the Vault tests: inline values must
+    /// be parsed as PEM rather than mistaken for a filesystem path.
+    const TEST_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\n\
+        MIIBbDCCARKgAwIBAgIUO023fiG5B/sykfylcl6sqJaDTlQwCgYIKoZIzj0EAwIw\n\
+        HDEaMBgGA1UEAwwRVlNNIFRlc3QgVmF1bHQgQ0EwHhcNMjYxMTI2MTU0MzE4WhcN\n\
+        MzYxMTIzMTU0MzE4WjAcMRowGAYDVQQDDBFWU00gVGVzdCBWYXVsdCBDQTBZMBMG\n\
+        ByqGSM49AgEGCCqGSM49AwEHA0IABGjn4UydI9FBnMo2zivVY5603xAboskGzZ4Z\n\
+        sjpppDXQDOn8/gLxJYMvbjV/TZ5fF/+Po9yjHcjcimX3JIiLqeujMjAwMB0GA1Ud\n\
+        DgQWBBQpp0ak7u0xmCWSbuo7bCof1cKi2DAPBgNVHRMBAf8EBTADAQH/MAoGCCqG\n\
+        SM49BAMCA0gAMEUCIGM5RTycZnwu2q7Pnu6BKY1MZGTefoBjBqdkqT52ojotAiEA\n\
+        w/c6vpMjMgW1newC6V20GvazQXNZbrs0aEhWhyVElcM=\n\
+        -----END CERTIFICATE-----\n";
+
+    fn unique_ca_path(label: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the unix epoch")
+            .as_nanos();
+        std::env::temp_dir().join(format!("vsm-ca-{label}-{}-{nanos}.pem", std::process::id()))
+    }
+
+    #[test]
+    fn ca_pem_from_inline_value() {
+        let value = format!("  {TEST_CA_PEM}  ");
+        let pem = ca_pem(Some(&value)).expect("whitespace-wrapped inline PEM resolves");
+        let pem = pem.as_deref().expect("inline PEM is present");
+        assert!(
+            pem.contains("-----BEGIN CERTIFICATE-----"),
+            "unexpected PEM: {pem}"
+        );
+    }
+
+    #[test]
+    fn ca_pem_from_file_path() {
+        let path = unique_ca_path("valid");
+        std::fs::write(&path, TEST_CA_PEM).expect("test CA file written");
+        let path_text = path.to_str().expect("UTF-8 temp path");
+
+        let pem = ca_pem(Some(path_text)).expect("CA path resolves");
+        assert!(pem
+            .as_deref()
+            .expect("file PEM is present")
+            .contains("-----BEGIN CERTIFICATE-----"));
+
+        std::fs::remove_file(&path).expect("test CA file removed");
+    }
+
+    #[test]
+    fn ca_pem_rejects_missing_path() {
+        let path = unique_ca_path("missing");
+        let path_text = path.to_str().expect("UTF-8 temp path");
+
+        let error = ca_pem(Some(path_text)).expect_err("missing CA path is rejected");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(path_text),
+            "error echoes the path: {message}"
+        );
+        assert!(message.contains("custom CA"), "unexpected error: {message}");
+    }
+
+    #[test]
+    fn ca_pem_rejects_value_without_certificates() {
+        for value in [
+            "not a pem",
+            "-----BEGIN CERTIFICATE-----\nnot-base64!\n-----END CERTIFICATE-----",
+        ] {
+            let error = ca_pem(Some(value)).expect_err("a CA without certificates is rejected");
+            let message = format!("{error:#}");
+            assert!(message.contains("custom CA"), "unexpected error: {message}");
+            assert!(
+                !message.contains(value),
+                "error echoes the value: {message}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_reads_vault_ca_and_redis_ca() {
+        let app = REFERENCE_APP.replace(
+            "\"SESSION_SECRET\": \"itsasecret\"",
+            "\"SESSION_SECRET\": \"itsasecret\",\n        \
+             \"VAULT_CA\": \"-----BEGIN CERTIFICATE-----...\",\n        \
+             \"REDIS_CA\": \"/tmp/ca.pem\"",
+        );
+        let (app_path, mappings_path) = write_fixtures("ca-keys", &app, REFERENCE_MAPPINGS);
+        let (config, _) = load(&app_path, &mappings_path).expect("CA keys load");
+        assert!(config.vault_ca.is_some(), "VAULT_CA is read");
+        assert!(config.redis_ca.is_some(), "REDIS_CA is read");
+
+        // The old key is not an alias: it must not populate either field.
+        let legacy = REFERENCE_APP.replace(
+            "\"SESSION_SECRET\": \"itsasecret\"",
+            "\"SESSION_SECRET\": \"itsasecret\",\n        \
+             \"CUSTOM_VAULT_CA\": \"/tmp/legacy.pem\"",
+        );
+        let (app_path, mappings_path) =
+            write_fixtures("legacy-ca-key", &legacy, REFERENCE_MAPPINGS);
+        let (config, _) = load(&app_path, &mappings_path).expect("legacy key is ignored");
+        assert_eq!(config.vault_ca, None);
+        assert_eq!(config.redis_ca, None);
+    }
 
     const REFERENCE_APP: &str = r#"{
         "HOSTNAME": "vsm.local.kronus.network",
