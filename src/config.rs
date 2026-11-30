@@ -221,7 +221,7 @@ pub(crate) fn ca_pem(value: Option<&str>) -> Result<Option<String>> {
 
     let mut certificates = 0usize;
     for certificate in rustls_pemfile::certs(&mut pem.as_bytes()) {
-        certificate.context("invalid PEM in the custom CA")?;
+        certificate.map_err(|_| anyhow::anyhow!("invalid PEM in the custom CA"))?;
         certificates += 1;
     }
     if certificates == 0 {
@@ -325,6 +325,23 @@ mod tests {
                 "error echoes the value: {message}"
             );
         }
+    }
+
+    #[test]
+    fn ca_pem_rejects_malformed_section_without_echoing_material() {
+        const SENTINEL: &str = "SECRET_SENTINEL";
+        let value = format!("{TEST_CA_PEM}-----BEGIN {SENTINEL}-----X\n");
+
+        let error = ca_pem(Some(&value)).expect_err("malformed PEM section is rejected");
+        let message = format!("{error:#}");
+        assert!(
+            !message.contains(SENTINEL),
+            "error echoes PEM material: {message}"
+        );
+        assert!(
+            message.contains("invalid PEM in the custom CA"),
+            "unexpected error: {message}"
+        );
     }
 
     #[test]
