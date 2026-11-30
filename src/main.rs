@@ -5,6 +5,7 @@ mod config;
 mod error;
 mod oidc;
 mod ovpn;
+mod ratelimit;
 mod session;
 mod state;
 mod vault;
@@ -22,7 +23,8 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Registry;
 
 use crate::oidc::OidcClient;
-use crate::session::{RedisStore, SessionStore};
+use crate::ratelimit::{IssuanceLimiter, RedisIssuanceLimiter};
+use crate::session::{RedisStore, SessionCrypto, SessionStore};
 use crate::state::AppState;
 use crate::vault::VaultClient;
 
@@ -68,8 +70,7 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
     tracing::info!(
         env = %config.env,
         hostname = %config.hostname,
-        redis_host = %config.redis_host,
-        redis_port = config.redis_port,
+        redis_endpoint = %config.redis_endpoint,
         vault_url = %config.vault_url,
         auth_issuer = %config.auth_issuer,
         auth_client_id = %config.auth_client_id,
@@ -79,10 +80,32 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
         "configuration loaded"
     );
 
+    // A configured REDIS_RECORD_SECRET keeps records and pending cookies valid
+    // across restarts; without one both are process-local.
+    let crypto = Arc::new(match config.record_secret.as_deref() {
+        Some(secret) => SessionCrypto::from_secret(secret.as_bytes()),
+        None => SessionCrypto::ephemeral(),
+    });
+    // Resolve the configured Redis CA once so both clients trust the same roots.
+    let redis_ca = crate::config::ca_pem(config.redis_ca.as_deref())?;
     let store: Arc<dyn SessionStore> = Arc::new(
-        RedisStore::connect(&config.redis_host, config.redis_port)
-            .await
-            .context("failed to connect to redis")?,
+        RedisStore::connect(
+            &config.redis_endpoint,
+            Arc::clone(&crypto),
+            redis_ca.as_deref(),
+        )
+        .await
+        .context("failed to connect to redis")?,
+    );
+    // The issuance quota shares the validated Redis endpoint, so TLS and
+    // credentials are identical to the session store.
+    let limiter: Arc<dyn IssuanceLimiter> = Arc::new(
+        RedisIssuanceLimiter::new(
+            &config.redis_endpoint,
+            config.issue_quota,
+            redis_ca.as_deref(),
+        )
+        .context("failed to build the issuance limiter")?,
     );
     // `new` still performs discovery with the dedicated client, but a
     // discovery failure is retained inside it and surfaced as 502 on
@@ -103,8 +126,10 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
 
     let state = AppState {
         config: Arc::new(config),
+        crypto,
         mappings: Arc::new(mappings),
         store,
+        limiter,
         oidc,
         vault,
     };
@@ -113,9 +138,12 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3000))
         .await
         .context("failed to bind listener")?;
-    axum::serve(listener, app)
-        .await
-        .context("failed to serve")?;
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+    )
+    .await
+    .context("failed to serve")?;
 
     Ok(())
 }
