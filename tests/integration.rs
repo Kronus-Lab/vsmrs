@@ -101,7 +101,7 @@ async fn whoami_expired_is_unauthorized() {
 
 #[tokio::test]
 #[ignore = "requires the integration stack"]
-async fn download_returns_ovpn() {
+async fn download_returns_ovpn_rsa_4096() {
     let mut s = TestSession::new(Some(&base_url()));
     let mut idp = TestSession::new(None);
     support::login(&mut s, &mut idp).await;
@@ -111,8 +111,32 @@ async fn download_returns_ovpn() {
         .await;
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     let disposition = r.headers()[reqwest::header::CONTENT_DISPOSITION].clone();
-    assert!(r.text().await.unwrap().contains("dev tun"));
+    let body = r.text().await.unwrap();
+    assert!(body.contains("dev tun"));
+    assert!(
+        body.contains("-----BEGIN RSA PRIVATE KEY-----"),
+        "the default client_key_type=rsa must render a 4096-bit RSA key: {body}"
+    );
     assert_eq!(disposition, "attachment; filename=\"myserver.ovpn\"");
+    support::logout(&mut s).await;
+}
+
+#[tokio::test]
+#[ignore = "requires the integration stack"]
+async fn download_returns_ovpn_ecdsa_p256() {
+    let mut s = TestSession::new(Some(&base_url()));
+    let mut idp = TestSession::new(None);
+    support::login(&mut s, &mut idp).await;
+    let token = s.csrf_token.clone().unwrap();
+    let r = s
+        .post_form("/api/servers/myserver", &[("csrf_token", &token)])
+        .await;
+    assert_eq!(r.status(), reqwest::StatusCode::OK);
+    let body = r.text().await.unwrap();
+    assert!(
+        body.contains("-----BEGIN EC PRIVATE KEY-----"),
+        "client_key_type=ec must render a P-256 EC key: {body}"
+    );
     support::logout(&mut s).await;
 }
 

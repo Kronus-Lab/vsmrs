@@ -129,8 +129,8 @@ mod tests {
             session_secret: TEST_SESSION_SECRET.to_owned(),
             env: "development".to_owned(),
             hostname: "localhost".to_owned(),
-            redis_host: "localhost".to_owned(),
-            redis_port: 6379,
+            redis_endpoint: crate::config::RedisEndpoint::for_tests("redis://localhost:6379/0"),
+            record_secret: None,
             vault_url: url::Url::parse("http://hcv.local.kronus.network").expect("valid url"),
             vault_ca: None,
             redis_ca: None,
@@ -140,14 +140,28 @@ mod tests {
             auth_client_secret: "devel1234".to_owned(),
             auth_username_field: "preferred_username".to_owned(),
             auth_groups_field: "groups".to_owned(),
+            issue_quota: crate::ratelimit::Quota {
+                limit: 10,
+                window_secs: 3600,
+            },
+            trust_proxy: false,
         }
     }
 
     fn app(store: Arc<dyn SessionStore>) -> Router {
         let state = AppState {
+            crypto: Arc::new(crate::session::SessionCrypto::from_secret(
+                TEST_SESSION_SECRET.as_bytes(),
+            )),
             config: Arc::new(test_config()),
             mappings: Arc::new(reference_mappings()),
             store,
+            limiter: Arc::new(crate::ratelimit::MemoryIssuanceLimiter::new(
+                crate::ratelimit::Quota {
+                    limit: 10,
+                    window_secs: 3600,
+                },
+            )),
             oidc: Arc::new(OidcClient::from_parts(
                 url::Url::parse(
                     "http://kc.local.kronus.network/realms/devel/protocol/openid-connect/auth",

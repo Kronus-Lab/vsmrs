@@ -318,6 +318,49 @@ mod tests {
         server.verify().await;
     }
 
+    /// The app renders whatever key type Vault returns; both supported leaf
+    /// types must survive the client parse unchanged.
+    #[tokio::test]
+    async fn issue_certificate_accepts_ecdsa_p256_and_rsa_4096_pem() {
+        let cases = [
+            (
+                "ecdsa-p256",
+                "-----BEGIN CERTIFICATE-----\nec-cert\n-----END CERTIFICATE-----",
+                "-----BEGIN EC PRIVATE KEY-----\nec-key\n-----END EC PRIVATE KEY-----",
+            ),
+            (
+                "rsa-4096",
+                "-----BEGIN CERTIFICATE-----\nrsa-cert\n-----END CERTIFICATE-----",
+                "-----BEGIN RSA PRIVATE KEY-----\nrsa-key\n-----END RSA PRIVATE KEY-----",
+            ),
+        ];
+        for (label, certificate, private_key) in cases {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/v1/vpn/devel/issue/client"))
+                .and(header("X-Vault-Token", "client-token-123"))
+                .and(body_json(json!({ "common_name": "testuser" })))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                    "data": {
+                        "certificate": certificate,
+                        "private_key": private_key
+                    }
+                })))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let issued = client(&server)
+                .issue_certificate("client-token-123", &mapping(), "testuser")
+                .await
+                .unwrap_or_else(|error| panic!("{label} issuance succeeds: {error:#}"));
+
+            assert_eq!(issued.certificate, certificate, "{label} certificate");
+            assert_eq!(issued.private_key, private_key, "{label} private key");
+            server.verify().await;
+        }
+    }
+
     /// A 307/308 login response must fail locally. Following it would replay
     /// the JWT body to whatever origin the redirect names.
     #[tokio::test]

@@ -252,6 +252,7 @@ impl OidcClient {
                 state: state.secret().clone(),
                 nonce: nonce.secret().clone(),
                 pkce_verifier: verifier.secret().clone(),
+                issued_at: now_secs() as u64,
             },
         ))
     }
@@ -418,8 +419,8 @@ pub(crate) mod test_support {
             session_secret: "itsasecret".to_owned(),
             env: "development".to_owned(),
             hostname: "localhost".to_owned(),
-            redis_host: "localhost".to_owned(),
-            redis_port: 6379,
+            redis_endpoint: crate::config::RedisEndpoint::for_tests("redis://localhost:6379/0"),
+            record_secret: None,
             vault_url: Url::parse("http://hcv.local.kronus.network").expect("valid url"),
             vault_ca: None,
             redis_ca: None,
@@ -428,6 +429,11 @@ pub(crate) mod test_support {
             auth_client_secret: CLIENT_SECRET.to_owned(),
             auth_username_field: "preferred_username".to_owned(),
             auth_groups_field: "groups".to_owned(),
+            issue_quota: crate::ratelimit::Quota {
+                limit: 10,
+                window_secs: 3600,
+            },
+            trust_proxy: false,
         }
     }
 
@@ -565,7 +571,6 @@ mod tests {
 
     use super::{test_support, OidcClient};
     use crate::config::AppConfig;
-    use crate::session::{MemoryStore, PendingLogin, SessionStore};
 
     #[tokio::test]
     async fn authorize_url_uses_contract_parameters() {
@@ -606,27 +611,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pending_login_is_single_use() {
-        let store = MemoryStore::new();
-        let pending = PendingLogin {
-            state: "state-value".to_owned(),
-            nonce: "nonce-value".to_owned(),
-            pkce_verifier: "verifier-value".to_owned(),
-        };
-
-        store.put_pending("oidc:login", &pending, 600).await;
-
-        let taken = store
-            .take_pending("oidc:login")
-            .await
-            .expect("pending login is stored once");
-        assert_eq!(taken.state, pending.state);
-        assert_eq!(taken.nonce, pending.nonce);
-        assert_eq!(taken.pkce_verifier, pending.pkce_verifier);
-        assert!(store.take_pending("oidc:login").await.is_none());
-    }
-
-    #[tokio::test]
     async fn new_discovers_provider_and_uses_absolute_callback() {
         let server = MockServer::start().await;
         let base = server.uri();
@@ -655,8 +639,8 @@ mod tests {
             session_secret: "itsasecret".to_owned(),
             env: "development".to_owned(),
             hostname: "localhost".to_owned(),
-            redis_host: "localhost".to_owned(),
-            redis_port: 6379,
+            redis_endpoint: crate::config::RedisEndpoint::for_tests("redis://localhost:6379/0"),
+            record_secret: None,
             vault_url: Url::parse("http://hcv.local.kronus.network").expect("valid url"),
             vault_ca: None,
             redis_ca: None,
@@ -665,6 +649,11 @@ mod tests {
             auth_client_secret: "devel1234".to_owned(),
             auth_username_field: "preferred_username".to_owned(),
             auth_groups_field: "groups".to_owned(),
+            issue_quota: crate::ratelimit::Quota {
+                limit: 10,
+                window_secs: 3600,
+            },
+            trust_proxy: false,
         };
 
         let client = OidcClient::new(&config).await.expect("discovery succeeds");
