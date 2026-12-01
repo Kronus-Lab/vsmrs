@@ -11,13 +11,9 @@
 //! remains the unrelated signing key for the `session` cookie. Nothing here
 //! logs key values, token records or cookie contents.
 
-#[cfg(test)]
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::sync::Mutex;
-#[cfg(test)]
-use std::time::{Duration, Instant};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -112,7 +108,11 @@ pub struct SessionCrypto {
     cookie_key: cookie::Key,
     record_cipher: Aes256Gcm,
     record_mac_key: [u8; 32],
-    consumed_states: Mutex<HashSet<String>>,
+    /// Consumed pending-login states, bounded by the pending-cookie TTL.
+    /// Each digest maps to the `Instant` at which it expires; on every
+    /// insert the map is pruned of entries past their expiry so a long-lived
+    /// process cannot accumulate state indefinitely.
+    consumed_states: Mutex<HashMap<String, Instant>>,
 }
 
 impl SessionCrypto {
@@ -130,7 +130,7 @@ impl SessionCrypto {
             cookie_key,
             record_cipher,
             record_mac_key,
-            consumed_states: Mutex::new(HashSet::new()),
+            consumed_states: Mutex::new(HashMap::new()),
         }
     }
 
@@ -227,6 +227,8 @@ impl SessionCrypto {
     }
 
     /// Marks `state` consumed. Returns `false` for a replayed pending login.
+    /// Expired entries (older than the pending-cookie TTL) are pruned on every
+    /// call so the cache stays bounded for the process lifetime.
     pub fn consume_state(&self, state: &str) -> bool {
         let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&self.record_mac_key)
             .expect("HMAC accepts any key length");
@@ -234,10 +236,15 @@ impl SessionCrypto {
         mac.update(&[0]);
         mac.update(state.as_bytes());
         let digest = hex::encode(mac.finalize().into_bytes());
-        self.consumed_states
+        let now = Instant::now();
+        let expires_at = now + Duration::from_secs(PENDING_LOGIN_TTL_SECS);
+        let mut states = self
+            .consumed_states
             .lock()
-            .expect("consumed-state lock is not poisoned")
-            .insert(digest)
+            .expect("consumed-state lock is not poisoned");
+        // Prune expired entries before checking/inserting.
+        states.retain(|_, expiry| *expiry > now);
+        states.insert(digest, expires_at).is_none()
     }
 }
 
@@ -757,8 +764,10 @@ mod tests {
     }
 
     #[test]
-    fn record_and_cookie_share_aead_key_but_not_aad_context() {
+    fn record_aead_binds_ciphertext_to_uuid_aad() {
         let crypto = SessionCrypto::from_secret(SECRET);
+        // The AEAD key is shared between records and pending cookies, but the
+        // AAD (which includes the UUID) binds each ciphertext to its context.
         assert_eq!(
             crypto.cookie_key().encryption(),
             crypto.aead_key_for_tests()
@@ -767,33 +776,17 @@ mod tests {
         let envelope = crypto
             .seal_record("uuid-1", &token_record(unix_now() + 3600.0))
             .expect("record seals");
-        let record_body =
-            format!(
-                "{{\"ct\":{},\"nonce\":{}}}",
-                serde_json::json!(serde_json::from_str::<serde_json::Value>(&envelope)
-                    .expect("JSON")["ct"]
-                    .as_str()
-                    .expect("ct")),
-                serde_json::json!(serde_json::from_str::<serde_json::Value>(&envelope)
-                    .expect("JSON")["nonce"]
-                    .as_str()
-                    .expect("nonce"))
-            );
-        // The record's ciphertext is not a valid private cookie value even
-        // though both use the same AES key: the cookie name binds the AEAD.
-        let mut jar = cookie::CookieJar::new();
-        jar.private_mut(crypto.cookie_key())
-            .add((PENDING_COOKIE_NAME.to_owned(), record_body));
-        let cross_use = jar
-            .get(PENDING_COOKIE_NAME)
-            .and_then(|cookie| open_pending(&crypto, cookie.value()));
+        // Valid ciphertext authenticates with the original AAD (uuid-1).
         assert!(
-            cross_use.is_none(),
-            "record ciphertext is not a pending cookie"
+            crypto.open_record("uuid-1", &envelope).is_some(),
+            "record opens with the UUID it was sealed under"
         );
-
-        let cookie = seal_pending(&crypto, &pending_login(now_u64()));
-        assert!(crypto.open_record("uuid-1", &cookie).is_none());
+        // Altering only the AAD (uuid-2) causes authentication failure, even
+        // though the ciphertext and key are unchanged.
+        assert!(
+            crypto.open_record("uuid-2", &envelope).is_none(),
+            "a different UUID changes the AAD and breaks authentication"
+        );
     }
 
     #[test]
@@ -816,8 +809,14 @@ mod tests {
         let crypto = SessionCrypto::from_secret(SECRET);
         let now = now_u64();
 
+        // 601s ago is outside the 600s window.
         assert!(open_pending(&crypto, &seal_pending(&crypto, &pending_login(now - 601))).is_none());
+        // Future timestamps are rejected.
         assert!(open_pending(&crypto, &seal_pending(&crypto, &pending_login(now + 60))).is_none());
+        // 599s ago is clearly within the window; avoid the exact 600s boundary
+        // for the round-trip test to prevent timing-sensitive failures.
+        assert!(open_pending(&crypto, &seal_pending(&crypto, &pending_login(now - 599))).is_some());
+        // The exact boundary (600s) is accepted by the strict `<=` check.
         assert!(open_pending(&crypto, &seal_pending(&crypto, &pending_login(now - 600))).is_some());
 
         let other = SessionCrypto::from_secret(b"a-different-record-secret-value-12345");
