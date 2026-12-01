@@ -302,7 +302,7 @@ fn optional_ca_string(raw: &Map<String, Value>, key: &str) -> Result<Option<Stri
 /// A trimmed value containing the certificate BEGIN marker is used as PEM;
 /// anything else is read from the filesystem. The PEM is validated before it
 /// is returned, and no error message includes the value or its contents.
-pub(crate) fn ca_pem(value: Option<&str>) -> Result<Option<String>> {
+pub fn ca_pem(value: Option<&str>) -> Result<Option<String>> {
     let Some(value) = value else {
         return Ok(None);
     };

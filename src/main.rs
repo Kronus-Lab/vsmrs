@@ -1,17 +1,5 @@
 //! VSM bootstrap: load and validate configuration before serving.
 
-mod authz;
-mod config;
-mod error;
-mod oidc;
-mod ovpn;
-mod ratelimit;
-mod session;
-mod state;
-mod vault;
-
-pub mod web;
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -22,11 +10,11 @@ use tracing_subscriber::reload;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Registry;
 
-use crate::oidc::OidcClient;
-use crate::ratelimit::{IssuanceLimiter, RedisIssuanceLimiter};
-use crate::session::{RedisStore, SessionCrypto, SessionStore};
-use crate::state::AppState;
-use crate::vault::VaultClient;
+use vsm::oidc::OidcClient;
+use vsm::ratelimit::{IssuanceLimiter, RedisIssuanceLimiter};
+use vsm::session::{RedisStore, SessionCrypto, SessionStore};
+use vsm::state::AppState;
+use vsm::vault::VaultClient;
 
 const APP_CONFIG_PATH: &str = "config/vsm/app.json";
 const MAPPINGS_CONFIG_PATH: &str = "config/vsm/vpn_group_mapping.json";
@@ -49,7 +37,7 @@ async fn main() {
 
 async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
     let (config, mappings) =
-        config::load(Path::new(APP_CONFIG_PATH), Path::new(MAPPINGS_CONFIG_PATH))
+        vsm::config::load(Path::new(APP_CONFIG_PATH), Path::new(MAPPINGS_CONFIG_PATH))
             .context("failed to load configuration")?;
 
     if config.is_development() {
@@ -87,7 +75,7 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
         None => SessionCrypto::ephemeral(),
     });
     // Resolve the configured Redis CA once so both clients trust the same roots.
-    let redis_ca = crate::config::ca_pem(config.redis_ca.as_deref())?;
+    let redis_ca = vsm::config::ca_pem(config.redis_ca.as_deref())?;
     let store: Arc<dyn SessionStore> = Arc::new(
         RedisStore::connect(
             &config.redis_endpoint,
@@ -134,7 +122,7 @@ async fn run(log_level: &reload::Handle<LevelFilter, Registry>) -> Result<()> {
         vault,
     };
 
-    let app = web::router(state);
+    let app = vsm::web::router(state);
     let listener = tokio::net::TcpListener::bind(("0.0.0.0", 3000))
         .await
         .context("failed to bind listener")?;

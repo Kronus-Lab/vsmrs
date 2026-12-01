@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 
-use redis::AsyncCommands;
 use reqwest::header::{COOKIE, LOCATION, SET_COOKIE};
 use reqwest::{Client, Response, StatusCode};
 
@@ -224,7 +223,13 @@ pub async fn logout(session: &mut TestSession) {
 }
 
 /// Force the current Redis record into the expired state without waiting.
+/// Reads the encrypted envelope, decrypts it with the fixture secret, sets
+/// `expires_at` to the past, re-encrypts, and writes it back with a bounded
+/// TTL so the next read deletes it due to expiry (not envelope rejection).
 pub async fn expire_session(session: &mut TestSession) {
+    use redis::AsyncCommands;
+    use vsm::session::SessionCrypto;
+
     let raw = session.cookie("session").expect("no session cookie");
     let decoded = percent_encoding::percent_decode_str(raw)
         .decode_utf8()
@@ -239,24 +244,31 @@ pub async fn expire_session(session: &mut TestSession) {
         "session id must be lowercase hex: {uuid}"
     );
 
+    // The fixture secret matches config/vsm/app.json REDIS_RECORD_SECRET.
+    let crypto = SessionCrypto::from_secret(b"devel-record-secret-change-me");
+
     let client = redis::Client::open("redis://127.0.0.1:6379/0").expect("invalid Redis URL");
     let mut connection = client
         .get_multiplexed_async_connection()
         .await
         .expect("connect to Redis");
-    let mut token: serde_json::Value = connection
-        .get(uuid)
-        .await
-        .map_err(|error| format!("failed to read session record: {error}"))
-        .and_then(|payload: String| {
-            serde_json::from_str(&payload)
-                .map_err(|error| format!("failed to parse session record: {error}"))
-        })
-        .expect("read session record");
-    token["expires_at"] = serde_json::json!(chrono::Utc::now().timestamp());
-    let payload = serde_json::to_string(&token).expect("serialize session record");
+
+    // Read the encrypted envelope.
+    let envelope: String = connection.get(uuid).await.expect("read session record");
+
+    // Decrypt, modify, re-encrypt.
+    let mut record = crypto
+        .open_record(uuid, &envelope)
+        .expect("fixture secret must decrypt the session record");
+    record.expires_at = chrono::Utc::now().timestamp() as f64 - 60.0;
+    let new_envelope = crypto
+        .seal_record(uuid, &record)
+        .expect("re-encrypt with expired timestamp");
+
+    // Write back with a bounded TTL (60s) so cleanup happens even if the
+    // binary doesn't read it immediately.
     let _: () = connection
-        .set(uuid, payload)
+        .set_ex(uuid, new_envelope, 60)
         .await
-        .expect("write session record");
+        .expect("write expired session record");
 }
