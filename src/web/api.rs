@@ -162,11 +162,12 @@ pub async fn download(
             tracing::warn!(
                 %error,
                 sub,
+                client_ip = %client_ip,
                 server = %server,
                 username = %username,
                 "issuance limiter unavailable"
             );
-            return ApiError(AppError::Internal).into_response();
+            return PageError(AppError::Internal).into_response();
         }
     }
 
@@ -184,7 +185,14 @@ pub async fn download(
         Ok(profile) => profile,
         Err(error) => {
             // Details go to the log only; the client gets a generic 502.
-            tracing::warn!(%error, "failed to assemble the VPN profile");
+            tracing::warn!(
+                %error,
+                sub,
+                client_ip = %client_ip,
+                server = %server,
+                username = %username,
+                "failed to assemble the VPN profile"
+            );
             return PageError(AppError::Upstream).into_response();
         }
     };
@@ -196,6 +204,7 @@ pub async fn download(
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::CONTENT_DISPOSITION, disposition)
         .body(Body::from(profile))
         .expect("a static download response is always valid")
@@ -218,13 +227,18 @@ async fn assemble_profile(
         .vault
         .issue_certificate(&client_token, mapping, username)
         .await?;
+    // Log only after render succeeds, so a metadata-validation failure does
+    // not emit a misleading "issued" event.
+    let profile = crate::ovpn::render(&metadata, &certificate)?;
     tracing::info!(sub, client_ip, username, server, "issued VPN profile");
-    crate::ovpn::render(&metadata, &certificate)
+    Ok(profile)
 }
 
 /// Resolves the caller's address. Only the first `X-Forwarded-For` hop is used,
 /// and only when `TRUST_PROXY=true`; otherwise the socket peer wins. The header
-/// is never trusted by default because a client can forge it.
+/// is never trusted by default because a client can forge it. When trusted, the
+/// forwarded value is validated as a parseable IP address; invalid values fall
+/// back to the socket peer so a malformed header cannot inject arbitrary text.
 fn client_ip(
     peer: Option<&ConnectInfo<std::net::SocketAddr>>,
     headers: &HeaderMap,
@@ -236,7 +250,11 @@ fn client_ip(
             .and_then(|value| value.to_str().ok())
             .and_then(|value| value.split(',').map(str::trim).find(|hop| !hop.is_empty()))
         {
-            return first.to_owned();
+            // Validate as an IP address before trusting; fall through to the
+            // socket peer when the header is malformed.
+            if first.parse::<std::net::IpAddr>().is_ok() {
+                return first.to_owned();
+            }
         }
     }
     peer.map(|ConnectInfo(address)| address.to_string())
@@ -615,6 +633,15 @@ mod tests {
             "192.0.2.10:12345",
             "no header falls back to the peer"
         );
+
+        // A malformed forwarded value is not a valid IP, so the peer wins.
+        let mut bad_headers = HeaderMap::new();
+        bad_headers.insert("X-Forwarded-For", "not-an-ip-address".parse().unwrap());
+        assert_eq!(
+            client_ip(Some(&peer), &bad_headers, true),
+            "192.0.2.10:12345",
+            "a non-IP forwarded value falls back to the socket peer"
+        );
     }
 
     /// Mounts the three Vault calls a successful download makes, all bound to
@@ -947,6 +974,14 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("attachment; filename=\"myserver.ovpn\"")
         );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store"),
+            "successful profile downloads must include Cache-Control: no-store"
+        );
         let body = response_body(response).await;
         assert!(
             body.contains("dev tun"),
@@ -1083,6 +1118,15 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or_default()
+                .starts_with("text/html"),
+            "an unavailable limiter must render the HTML error page"
+        );
         assert!(
             vault
                 .received_requests()
