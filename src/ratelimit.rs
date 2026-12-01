@@ -59,6 +59,18 @@ pub struct RedisIssuanceLimiter {
 
 impl RedisIssuanceLimiter {
     pub fn new(endpoint: &RedisEndpoint, quota: Quota, ca_pem: Option<&str>) -> Result<Self> {
+        // Redis stores expiry as i64 milliseconds since epoch. The window in
+        // seconds must leave room for `now_ms + window_ms` without overflowing,
+        // and must also fit in the signed 32-bit range `EXPIRE` accepts for its
+        // seconds argument on older servers. Bound conservatively at
+        // `i64::MAX / 1000` so neither computation can wrap.
+        let max_window_secs = (i64::MAX / 1000) as u64;
+        if quota.window_secs > max_window_secs {
+            anyhow::bail!(
+                "ISSUE_WINDOW_SECS {} exceeds the maximum supported value {max_window_secs}",
+                quota.window_secs
+            );
+        }
         let client = endpoint.client(ca_pem)?;
         Ok(Self { client, quota })
     }
@@ -69,7 +81,7 @@ impl IssuanceLimiter for RedisIssuanceLimiter {
     async fn try_consume(&self, sub: &str) -> Result<Decision> {
         let mut connection = self.client.get_multiplexed_async_connection().await?;
         let key = quota_key(sub);
-        let (count, ttl): (i64, i64) = SCRIPT
+        let (count, pttl): (i64, i64) = SCRIPT
             .prepare_invoke()
             .key(&key)
             .arg(self.quota.limit)
@@ -77,8 +89,16 @@ impl IssuanceLimiter for RedisIssuanceLimiter {
             .invoke_async(&mut connection)
             .await?;
         if count > i64::from(self.quota.limit) {
+            // PTTL returns milliseconds; round up to whole seconds, minimum 1.
+            // Negative sentinels (-1 no expiry, -2 missing key) fall back to the
+            // full window so a transient Redis state cannot skip the wait.
+            let retry_after_secs = if pttl > 0 {
+                (pttl as u64).div_ceil(1000)
+            } else {
+                self.quota.window_secs
+            };
             Ok(Decision::RateLimited {
-                retry_after_secs: ttl.max(1) as u64,
+                retry_after_secs: retry_after_secs.max(1),
             })
         } else {
             Ok(Decision::Allowed)
@@ -98,8 +118,8 @@ static SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| 
         redis.call('EXPIRE', KEYS[1], ARGV[2])
     end
     if count > tonumber(ARGV[1]) then
-        local ttl = redis.call('TTL', KEYS[1])
-        return { count, ttl > 0 and ttl or tonumber(ARGV[2]) }
+        local pttl = redis.call('PTTL', KEYS[1])
+        return { count, pttl > 0 and pttl or (tonumber(ARGV[2]) * 1000) }
     end
     return { count, 0 }
         "#,
@@ -107,10 +127,18 @@ static SCRIPT: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| 
 });
 
 /// Process-local limiter used by unit tests; never compiled into the binary.
+/// Uses fixed-window semantics: each subject has a window start and count,
+/// the window resets only on expiry, and denied attempts do not extend it.
 #[cfg(test)]
 pub(crate) struct MemoryIssuanceLimiter {
     quota: Quota,
-    attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    windows: Mutex<HashMap<String, WindowEntry>>,
+}
+
+#[cfg(test)]
+struct WindowEntry {
+    started_at: Instant,
+    count: u32,
 }
 
 #[cfg(test)]
@@ -118,17 +146,17 @@ impl MemoryIssuanceLimiter {
     pub(crate) fn new(quota: Quota) -> Self {
         Self {
             quota,
-            attempts: Mutex::new(HashMap::new()),
+            windows: Mutex::new(HashMap::new()),
         }
     }
 
     /// Counts attempts already consumed for `sub`, for handler assertions.
     pub(crate) fn consumed(&self, sub: &str) -> usize {
-        self.attempts
+        self.windows
             .lock()
             .expect("limiter lock is not poisoned")
             .get(sub)
-            .map_or(0, Vec::len)
+            .map_or(0, |entry| entry.count as usize)
     }
 }
 
@@ -136,21 +164,31 @@ impl MemoryIssuanceLimiter {
 #[async_trait]
 impl IssuanceLimiter for MemoryIssuanceLimiter {
     async fn try_consume(&self, sub: &str) -> Result<Decision> {
-        let mut attempts = self.attempts.lock().expect("limiter lock is not poisoned");
+        let mut windows = self.windows.lock().expect("limiter lock is not poisoned");
         let now = Instant::now();
         let window = std::time::Duration::from_secs(self.quota.window_secs);
-        let entries = attempts.entry(sub.to_owned()).or_default();
-        entries.retain(|when| now.duration_since(*when) < window);
-        entries.push(now);
-        if entries.len() > self.quota.limit as usize {
-            let oldest = entries.first().copied().unwrap_or(now);
-            let elapsed = now.duration_since(oldest).as_secs();
-            let retry = self.quota.window_secs.saturating_sub(elapsed).max(1);
-            return Ok(Decision::RateLimited {
-                retry_after_secs: retry,
-            });
+        let entry = windows.entry(sub.to_owned()).or_insert(WindowEntry {
+            started_at: now,
+            count: 0,
+        });
+
+        // Fixed-window: reset only when the window has fully elapsed.
+        if now.duration_since(entry.started_at) >= window {
+            entry.started_at = now;
+            entry.count = 0;
         }
-        Ok(Decision::Allowed)
+
+        entry.count += 1;
+
+        if entry.count > self.quota.limit {
+            let elapsed = now.duration_since(entry.started_at).as_secs();
+            let retry = self.quota.window_secs.saturating_sub(elapsed).max(1);
+            Ok(Decision::RateLimited {
+                retry_after_secs: retry,
+            })
+        } else {
+            Ok(Decision::Allowed)
+        }
     }
 }
 
@@ -230,6 +268,59 @@ mod tests {
         assert_eq!(
             limiter.try_consume("bob").await.expect("bob succeeds"),
             Decision::Allowed
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_limiter_fixed_window_resets_after_expiry() {
+        let limiter = MemoryIssuanceLimiter::new(Quota {
+            limit: 1,
+            window_secs: 1,
+        });
+        // t≈0: first attempt allowed, opens the fixed window.
+        assert_eq!(
+            limiter.try_consume("alice").await.expect("first succeeds"),
+            Decision::Allowed
+        );
+        // t≈0.1s: still within the window, second attempt denied.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(matches!(
+            limiter
+                .try_consume("alice")
+                .await
+                .expect("denial is a decision"),
+            Decision::RateLimited { .. }
+        ));
+        assert_eq!(
+            limiter.consumed("alice"),
+            2,
+            "denied attempts increment the count without extending the window"
+        );
+        // t≈1.1s: window has elapsed, fixed window resets, third attempt allowed.
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        assert_eq!(
+            limiter.try_consume("alice").await.expect("reset succeeds"),
+            Decision::Allowed
+        );
+        assert_eq!(limiter.consumed("alice"), 1, "count resets with the window");
+    }
+
+    #[test]
+    fn redis_limiter_rejects_window_that_overflows_redis_deadline() {
+        let endpoint =
+            crate::config::RedisEndpoint::for_tests("redis://user:pass@example.com:6380/0");
+        let huge = (i64::MAX / 1000) as u64 + 1;
+        let result = RedisIssuanceLimiter::new(
+            &endpoint,
+            Quota {
+                limit: 10,
+                window_secs: huge,
+            },
+            None,
+        );
+        assert!(
+            result.is_err(),
+            "window_secs that would overflow Redis expiry must be rejected"
         );
     }
 
