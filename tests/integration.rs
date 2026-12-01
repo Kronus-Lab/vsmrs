@@ -1,9 +1,69 @@
 mod support;
 
+use rsa::pkcs1::DecodeRsaPrivateKey;
+use rsa::traits::PublicKeyParts;
 use support::TestSession;
 
 fn base_url() -> String {
     std::env::var("VSM_BASE_URL").unwrap_or_else(|_| "http://localhost:3000".to_string())
+}
+
+/// Client key type the integration stack is configured to issue.
+///
+/// The Vault role issues one key type for every server, so the stack and the
+/// test run must agree before a download can be asserted deterministically.
+/// `test/presetup/main.tf` defaults to RSA; stacks configured with
+/// `client_key_type = "ec"` must export `CLIENT_KEY_TYPE=ec` (the same
+/// convention the Cypress suite uses). `VSM_CLIENT_KEY_TYPE` is accepted as
+/// an integration-specific alias.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientKeyType {
+    Rsa,
+    Ec,
+}
+
+impl ClientKeyType {
+    fn from_env() -> Self {
+        let value = ["VSM_CLIENT_KEY_TYPE", "CLIENT_KEY_TYPE"]
+            .iter()
+            .find_map(|name| std::env::var(name).ok())
+            .unwrap_or_else(|| "rsa".to_owned());
+        match value.trim().to_ascii_lowercase().as_str() {
+            "rsa" => Self::Rsa,
+            "ec" | "ecdsa" | "p256" => Self::Ec,
+            other => panic!(
+                "unsupported client key type `{other}`; set CLIENT_KEY_TYPE to `rsa` or `ec`"
+            ),
+        }
+    }
+}
+
+/// Returns `false` when the stack issues the other key type, so the caller can
+/// skip instead of asserting a contradictory expectation.
+fn stack_issues(expected: ClientKeyType) -> bool {
+    let actual = ClientKeyType::from_env();
+    if actual != expected {
+        eprintln!(
+            "skipping: stack client key type is {actual:?}, not {expected:?} \
+             (set CLIENT_KEY_TYPE to match the stack)"
+        );
+        return false;
+    }
+    true
+}
+
+/// Extract one complete PEM block from a rendered profile.
+fn private_key_pem<'a>(profile: &'a str, label: &str) -> &'a str {
+    let begin = format!("-----BEGIN {label}-----");
+    let end = format!("-----END {label}-----");
+    let start = profile
+        .find(&begin)
+        .unwrap_or_else(|| panic!("profile has no `{begin}` block: {profile}"));
+    let block = &profile[start..];
+    let finish = block
+        .find(&end)
+        .unwrap_or_else(|| panic!("profile has no `{end}` terminator: {profile}"));
+    &block[..finish + end.len()]
 }
 
 #[tokio::test]
@@ -102,6 +162,9 @@ async fn whoami_expired_is_unauthorized() {
 #[tokio::test]
 #[ignore = "requires the integration stack"]
 async fn download_returns_ovpn_rsa_4096() {
+    if !stack_issues(ClientKeyType::Rsa) {
+        return;
+    }
     let mut s = TestSession::new(Some(&base_url()));
     let mut idp = TestSession::new(None);
     support::login(&mut s, &mut idp).await;
@@ -113,9 +176,16 @@ async fn download_returns_ovpn_rsa_4096() {
     let disposition = r.headers()[reqwest::header::CONTENT_DISPOSITION].clone();
     let body = r.text().await.unwrap();
     assert!(body.contains("dev tun"));
-    assert!(
-        body.contains("-----BEGIN RSA PRIVATE KEY-----"),
-        "the default client_key_type=rsa must render a 4096-bit RSA key: {body}"
+    let key = private_key_pem(&body, "RSA PRIVATE KEY");
+    let (label, der) = pem_rfc7468::decode_vec(key.as_bytes())
+        .unwrap_or_else(|error| panic!("RSA private key is not valid PEM: {error}"));
+    assert_eq!(label, "RSA PRIVATE KEY");
+    let key = rsa::RsaPrivateKey::from_pkcs1_der(&der)
+        .unwrap_or_else(|error| panic!("RSA private key is not PKCS#1: {error}"));
+    assert_eq!(
+        key.n().bits(),
+        4096,
+        "the reference stack's default client_key_type=rsa must render a 4096-bit RSA modulus"
     );
     assert_eq!(disposition, "attachment; filename=\"myserver.ovpn\"");
     support::logout(&mut s).await;
@@ -124,6 +194,9 @@ async fn download_returns_ovpn_rsa_4096() {
 #[tokio::test]
 #[ignore = "requires the integration stack"]
 async fn download_returns_ovpn_ecdsa_p256() {
+    if !stack_issues(ClientKeyType::Ec) {
+        return;
+    }
     let mut s = TestSession::new(Some(&base_url()));
     let mut idp = TestSession::new(None);
     support::login(&mut s, &mut idp).await;
@@ -133,9 +206,16 @@ async fn download_returns_ovpn_ecdsa_p256() {
         .await;
     assert_eq!(r.status(), reqwest::StatusCode::OK);
     let body = r.text().await.unwrap();
-    assert!(
-        body.contains("-----BEGIN EC PRIVATE KEY-----"),
-        "client_key_type=ec must render a P-256 EC key: {body}"
+    let key = private_key_pem(&body, "EC PRIVATE KEY");
+    let (label, der) = pem_rfc7468::decode_vec(key.as_bytes())
+        .unwrap_or_else(|error| panic!("EC private key is not valid PEM: {error}"));
+    assert_eq!(label, "EC PRIVATE KEY");
+    let key = p256::SecretKey::from_sec1_der(&der)
+        .unwrap_or_else(|error| panic!("EC private key is not a P-256 SEC1 key: {error}"));
+    assert_eq!(
+        key.to_bytes().len(),
+        32,
+        "client_key_type=ec must render a 256-bit P-256 private scalar"
     );
     support::logout(&mut s).await;
 }
