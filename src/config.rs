@@ -65,7 +65,7 @@ impl RedisEndpoint {
             "{}://{}:{}/0",
             url.scheme(),
             url.host_str().expect("test host"),
-            url.port_or_known_default().expect("test port")
+            url.port().unwrap_or(6379)
         );
         Self { url, redacted }
     }
@@ -382,9 +382,7 @@ fn redis_endpoint(raw: &Map<String, Value>, is_development: bool) -> Result<Redi
         bail!("REDIS_URL must use rediss with credentials outside development");
     }
 
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| anyhow::anyhow!("REDIS_URL must specify a valid port"))?;
+    let port = url.port().unwrap_or(6379);
     let redacted = format!("{}://{}:{}/0", url.scheme(), host, port);
     Ok(RedisEndpoint { url, redacted })
 }
@@ -936,6 +934,14 @@ mod tests {
         }
         assert!(!config_debug.contains("devel1234"), "leaked client secret");
         assert!(!config_debug.contains("devel-record-secret-value"));
+    }
+
+    #[test]
+    fn redis_url_defaults_to_6379_when_port_is_omitted() {
+        let app = REFERENCE_APP.replace("redis://localhost:6379/0", "redis://localhost/0");
+        let (app_path, mappings_path) = write_fixtures("default-port", &app, REFERENCE_MAPPINGS);
+        let (config, _) = load(&app_path, &mappings_path).expect("default port loads");
+        assert_eq!(config.redis_endpoint.redacted(), "redis://localhost:6379/0");
     }
 
     #[test]
