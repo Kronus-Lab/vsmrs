@@ -63,8 +63,10 @@ cargo build --release
 
 `SESSION_SECRET`, `ENV`, `HOSTNAME`, `REDIS_URL`, `VAULT_URL`,
 `VAULT_CA` (optional), `REDIS_CA` (optional), `REDIS_RECORD_SECRET` (optional), `AUTH_ISSUER`,
-`AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_USERNAME_FIELD`, and
-`AUTH_GROUPS_FIELD` are loaded from `app.json`; each mapping in `vpn_group_mapping.json` supplies
+`AUTH_CLIENT_ID`, `AUTH_CLIENT_SECRET`, `AUTH_USERNAME_FIELD`, `AUTH_GROUPS_FIELD`,
+`ISSUE_LIMIT_PER_HOUR` (positive integer, e.g. 10), and
+`ISSUE_WINDOW_SECS` (positive integer, e.g. 3600) are loaded from `app.json`;
+each mapping in `vpn_group_mapping.json` supplies
 `vpn_server`, `idp_group`, `vault_metadata_mountpoint`, `vault_metadata_path`,
 `vault_pki_mountpoint`, `vault_jwt_role`, and `vault_jwt_path`. Duplicate
 `vpn_server` values or missing/invalid keys abort startup. `SESSION_SECRET`
@@ -161,13 +163,15 @@ npm run audit              # cargo audit
 (unreachable RSA private-key path; see the comment in that file). All other
 advisories are enforced. To build the statically linked binary and the scratch
 image, `npm run build` (`./scripts/build-image.sh`) compiles the release binary
-for `x86_64-unknown-linux-musl` in a digest-pinned Rust builder container derived
-locally with the required musl build packages. Dependencies are fetched with
-`cargo fetch --locked --target`, then the actual compile runs in a second
-container with `--network none` and `CARGO_NET_OFFLINE=true`. The resulting
-`dist/vsm` is packaged into a `FROM scratch` image; push builds add
-`--provenance=true --sbom=true`, and published images are cosign-signed and
-verified by digest in CI.
+for `x86_64-unknown-linux-musl` in a pinned `rust:1-alpine` builder container
+(**statically linked**) into `dist/vsm`; no host musl toolchain is needed. The
+toolchain, crate registry and target dir are cached in `vsm-rustup`,
+`vsm-cargo` and `vsm-build-cache` (or under `VSM_CACHE_DIR`); Cargo and rustup
+invalidate each layer per dependency or toolchain change, and `--locked` makes
+a stale lockfile fail the build instead of silently re-resolving. The image
+itself is `FROM scratch` packaging only and contains just `/vsm` plus an
+entrypoint. Push builds (with `--push`) add `--provenance=true --sbom=true`;
+the `docker-daily.yml` workflow cosign-signs published images.
 
 ```sh
 npm run build                 # or: ./scripts/build-image.sh

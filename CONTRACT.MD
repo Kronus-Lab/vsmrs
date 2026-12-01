@@ -50,7 +50,7 @@ Loaded once at process start from a path relative to the working directory (`/ap
 | `AUTH_GROUPS_FIELD` | string | Userinfo claim holding the groups list. |
 | `ISSUE_LIMIT_PER_HOUR` | positive integer | Per-subject issuance budget: maximum download attempts in one fixed window. |
 | `ISSUE_WINDOW_SECS` | positive integer | Fixed window length in seconds for `ISSUE_LIMIT_PER_HOUR`. |
-| `TRUST_PROXY` | optional boolean | When `true`, only the first `X-Forwarded-For` hop is the client address; default `false` uses the socket peer. |
+| `TRUST_PROXY` | optional boolean | When `true`, only the first `X-Forwarded-For` hop is the client address, validated as a parseable IP (invalid values fall back to the socket peer); default `false` uses the socket peer. |
 
 ### 2.2 `config/vsm/vpn_group_mapping.json`
 
@@ -132,7 +132,7 @@ Invalid metadata is rejected before rendering. The multi-line exemption applies 
 
 **`GET /api/whoami`** — Valid session: `200 application/json`, body `{"username":"<username>","vpn_servers":["..."]}`, listing exactly the authorized servers. Unauthenticated: `401 {"error-message":"Not Authenticated"}`. Missing groups claim: `500` well-formed JSON with the misconfiguration message.
 
-**`POST /api/servers/{server}`** — Form-encoded `csrf_token`. Valid session + CSRF + authorization: `200`, `Content-Type: text/plain`, `Content-Disposition: attachment; filename="<server>.ovpn"`. Unauthenticated: `401`, empty body. Denied or unknown server: `403` error page, and **no Vault call**. Missing groups or subject claim: `500`. Over the per-subject issuance quota: `429` HTML error page with `Retry-After` seconds, and **no Vault call**. Limiter failure: `500`, fail closed, and **no Vault call**. Vault failure: `502` generic error page, details logged only. Successful issuance logs `sub`, `client_ip`, `server`, and `username`; tokens and cookies are never logged.
+**`POST /api/servers/{server}`** — Form-encoded `csrf_token`. Valid session + CSRF + authorization: `200`, `Content-Type: text/plain`, `Content-Disposition: attachment; filename="<server>.ovpn"`, `Cache-Control: no-store`. Unauthenticated: `401`, empty body. Denied or unknown server: `403` error page, and **no Vault call**. Missing groups or subject claim: `500`. Over the per-subject issuance quota: `429` HTML error page with `Retry-After` seconds, and **no Vault call**. Limiter failure: `500` HTML error page, fail closed, and **no Vault call**. Vault failure: `502` generic error page, details logged only. Successful issuance logs `sub`, `client_ip`, `server`, and `username`; tokens and cookies are never logged.
 
 ## 4. Session and state contract
 
