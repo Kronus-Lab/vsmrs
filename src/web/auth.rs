@@ -12,8 +12,8 @@ use tracing::debug;
 
 use crate::error::{AppError, PageError};
 use crate::session::{
-    build_pending_cookie, build_session_cookie, new_uuid, seal_pending, PendingCookieKey,
-    PendingLogin, TokenRecord, PENDING_COOKIE_NAME,
+    build_pending_cookie, build_session_cookie, new_uuid, open_pending, seal_pending,
+    PendingCookieKey, TokenRecord, PENDING_COOKIE_NAME,
 };
 use crate::state::AppState;
 
@@ -86,8 +86,9 @@ pub async fn callback(
     let Some(query_state) = query.state else {
         return PageError(AppError::BadState).into_response();
     };
-    // The browser only holds an AEAD ciphertext: decrypting it authenticates
-    // the cookie name and enforces the server-side age bound.
+    // The private jar removes its own encryption layer, leaving the inner
+    // sealed pending login. Opening it authenticates the ciphertext and
+    // enforces the age bound independently of the browser's Max-Age.
     let Some(pending_cookie) = jar
         .get(PENDING_COOKIE_NAME)
         .map(|cookie| cookie.value().to_owned())
@@ -95,14 +96,8 @@ pub async fn callback(
         debug!("OIDC callback has no pending-login cookie");
         return PageError(AppError::BadState).into_response();
     };
-    // The private jar has already authenticated and decrypted the cookie;
-    // parse the plaintext and enforce the age bound independently of Max-Age.
-    let Ok(pending) = serde_json::from_str::<PendingLogin>(&pending_cookie) else {
-        debug!("OIDC callback pending-login cookie is malformed");
-        return PageError(AppError::BadState).into_response();
-    };
-    if !pending.is_fresh_at(unix_now() as u64) {
-        debug!("OIDC callback pending-login cookie is stale");
+    let Some(pending) = open_pending(&state.crypto, &pending_cookie) else {
+        debug!("OIDC callback pending-login cookie is invalid or stale");
         return PageError(AppError::BadState).into_response();
     };
     if !bool::from(pending.state.as_bytes().ct_eq(query_state.as_bytes())) {
@@ -216,13 +211,14 @@ mod tests {
     use subtle::ConstantTimeEq;
     use tower::ServiceExt;
     use url::Url;
-    use wiremock::MockServer;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use crate::config::{AppConfig, Mapping};
     use crate::oidc::OidcClient;
     use crate::session::{
         seal_pending, MemoryStore, PendingLogin, SessionCrypto, SessionStore, TokenRecord,
-        PENDING_COOKIE_NAME,
+        PENDING_COOKIE_NAME, PENDING_LOGIN_TTL_SECS,
     };
     use crate::state::AppState;
 
@@ -437,9 +433,12 @@ mod tests {
         unix_now() as u64
     }
 
-    /// Encrypts a complete pending login into the value of `oidc_pending`.
+    /// Builds the value of `oidc_pending` as the browser receives it from
+    /// `/auth/login`: the sealed pending login is added to the private jar,
+    /// which encrypts it a second time. Mirroring both layers here keeps the
+    /// handler tests faithful to the real redirect flow.
     fn pending_cookie_value_at(crypto: &SessionCrypto, issued_at: u64, state: &str) -> String {
-        seal_pending(
+        let sealed = seal_pending(
             crypto,
             &PendingLogin {
                 state: state.to_owned(),
@@ -447,7 +446,14 @@ mod tests {
                 pkce_verifier: "some-verifier".to_owned(),
                 issued_at,
             },
-        )
+        );
+        let mut jar = cookie::CookieJar::new();
+        jar.private_mut(crypto.cookie_key())
+            .add((PENDING_COOKIE_NAME.to_owned(), sealed));
+        jar.get(PENDING_COOKIE_NAME)
+            .expect("private cookie is present")
+            .value()
+            .to_owned()
     }
 
     fn pending_cookie_value(crypto: &SessionCrypto) -> String {
@@ -485,6 +491,18 @@ mod tests {
             .iter()
             .map(|value| value.to_str().expect("cookie header is text").to_owned())
             .collect()
+    }
+
+    /// Counts token endpoint calls, so a rejected callback can be proven to
+    /// have failed before any code exchange with the provider.
+    async fn token_requests(server: &MockServer) -> usize {
+        server
+            .received_requests()
+            .await
+            .expect("wiremock records requests")
+            .iter()
+            .filter(|request| request.url.path() == "/token")
+            .count()
     }
 
     fn token_record(expires_at: f64) -> TokenRecord {
@@ -573,13 +591,28 @@ mod tests {
     #[tokio::test]
     async fn callback_with_tampered_pending_cookie_is_rejected() {
         let crypto = test_crypto();
+        let server = MockServer::start().await;
+        let base = server.uri();
+        crate::oidc::test_support::mount_provider(
+            &server,
+            json!({
+                "access_token": "access-token-value",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": crate::oidc::test_support::signed_id_token(&base, "some-nonce"),
+            }),
+            0,
+        )
+        .await;
         let store = Arc::new(CountingStore::new());
 
-        // A ciphertext from another provider must not be trusted.
-        let tampered = pending_cookie_value_at(&test_crypto(), now_u64(), "good-state");
+        // Sealed with a different key: the router cannot authenticate or
+        // decrypt it, so it must never reach the code exchange.
+        let other = SessionCrypto::from_secret(b"a-different-record-secret-value-12345");
+        let tampered = pending_cookie_value_at(&other, now_u64(), "good-state");
 
         let response = send_with_cookie(
-            app(store.clone(), &crypto),
+            app_with_provider(store.clone(), &server, &crypto).await,
             Method::GET,
             "/auth/callback?state=good-state&code=some-code",
             PENDING_COOKIE_NAME,
@@ -588,7 +621,14 @@ mod tests {
         .await;
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert!(set_cookies(&response).is_empty());
         assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            token_requests(&server).await,
+            0,
+            "a tampered pending cookie must not trigger a code exchange"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]
@@ -689,6 +729,85 @@ mod tests {
         assert_eq!(store.puts.load(Ordering::SeqCst), 1);
         let ttl = store.last_ttl();
         assert!((3598..=3600).contains(&ttl), "unexpected token TTL: {ttl}");
+        server.verify().await;
+    }
+
+    /// End-to-end through the handlers: the cookie issued by `/auth/login`
+    /// must open in `/auth/callback`, exactly as in a browser redirect. The
+    /// token stub is mounted after login because the nonce is generated there.
+    #[tokio::test]
+    async fn login_cookie_is_accepted_by_callback() {
+        let crypto = test_crypto();
+        let server = MockServer::start().await;
+        let base = server.uri();
+        crate::oidc::test_support::mount_provider(&server, json!({}), 1).await;
+        let store = Arc::new(CountingStore::new());
+        let router = app_with_provider(store.clone(), &server, &crypto).await;
+
+        let login = send(router.clone(), Method::GET, "/auth/login").await;
+        assert_eq!(login.status(), StatusCode::FOUND);
+        let set_cookie = set_cookies(&login)
+            .into_iter()
+            .find(|value| value.starts_with("oidc_pending="))
+            .expect("login sets a pending cookie");
+        let pending_value = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .strip_prefix("oidc_pending=")
+            .expect("cookie name")
+            .to_owned();
+        let location = login
+            .headers()
+            .get(header::LOCATION)
+            .and_then(|value| value.to_str().ok())
+            .expect("login redirects to the provider")
+            .to_owned();
+        let authorize = Url::parse(&location).expect("valid authorization URL");
+        let state = authorize
+            .query_pairs()
+            .find(|(key, _)| key == "state")
+            .map(|(_, value)| value.into_owned())
+            .expect("authorization request carries state");
+        let nonce = authorize
+            .query_pairs()
+            .find(|(key, _)| key == "nonce")
+            .map(|(_, value)| value.into_owned())
+            .expect("authorization request carries nonce");
+
+        Mock::given(method("POST"))
+            .and(path("/token"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "access_token": "access-token-value",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": crate::oidc::test_support::signed_id_token(&base, &nonce),
+            })))
+            .with_priority(1)
+            .mount(&server)
+            .await;
+
+        let response = send_with_cookie(
+            router,
+            Method::GET,
+            &format!("/auth/callback?state={state}&code=some-code"),
+            PENDING_COOKIE_NAME,
+            &pending_value,
+        )
+        .await;
+
+        assert_eq!(
+            response.status(),
+            StatusCode::FOUND,
+            "the cookie from /auth/login must pass the pending-login stage"
+        );
+        assert!(
+            set_cookies(&response)
+                .iter()
+                .any(|value| value.starts_with("session=")),
+            "a successful callback must issue a session"
+        );
+        assert_eq!(store.puts.load(Ordering::SeqCst), 1);
         server.verify().await;
     }
 
@@ -1015,20 +1134,44 @@ mod tests {
     #[tokio::test]
     async fn callback_rejects_expired_pending_login() {
         let crypto = test_crypto();
+        let server = MockServer::start().await;
+        let base = server.uri();
+        crate::oidc::test_support::mount_provider(
+            &server,
+            json!({
+                "access_token": "access-token-value",
+                "token_type": "Bearer",
+                "expires_in": 3600,
+                "id_token": crate::oidc::test_support::signed_id_token(&base, "some-nonce"),
+            }),
+            0,
+        )
+        .await;
         let store = Arc::new(CountingStore::new());
 
+        let stale = pending_cookie_value_at(
+            &crypto,
+            now_u64() - PENDING_LOGIN_TTL_SECS - 1,
+            "good-state",
+        );
         let response = send_with_cookie(
-            app(store.clone(), &crypto),
+            app_with_provider(store.clone(), &server, &crypto).await,
             Method::GET,
             "/auth/callback?state=good-state&code=some-code",
             PENDING_COOKIE_NAME,
-            &pending_cookie_value(&crypto),
+            &stale,
         )
         .await;
 
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         assert!(set_cookies(&response).is_empty());
         assert_eq!(store.puts.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            token_requests(&server).await,
+            0,
+            "a stale pending cookie must not trigger a code exchange"
+        );
+        server.verify().await;
     }
 
     #[tokio::test]

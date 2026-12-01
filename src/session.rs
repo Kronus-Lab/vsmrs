@@ -259,7 +259,8 @@ pub fn seal_pending(crypto: &SessionCrypto, pending: &PendingLogin) -> String {
 }
 
 /// Decrypts and validates a pending cookie, rejecting stale or future logins.
-#[cfg(test)]
+/// Used by the callback to open the value carried by `PrivateCookieJar` (which
+/// already removed the jar's own encryption layer).
 pub fn open_pending(crypto: &SessionCrypto, value: &str) -> Option<PendingLogin> {
     let mut jar = cookie::CookieJar::new();
     jar.add(cookie::Cookie::new(PENDING_COOKIE_NAME, value.to_owned()));
