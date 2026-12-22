@@ -26,9 +26,8 @@
 - E2E: `docker-compose-common.yml` + `docker-compose-e2e.yml`, image `kr0nus/vsm:devel`, Cypress `cypress/e2e/vsm.cy.js` in Chrome and Firefox; delete `cypress/screenshots` and `cypress/downloads` between runs.
 - Image build: `npm run build` (`scripts/build-image.sh`) compiles the static musl binary in a pinned `rust:1-alpine` builder container into `dist/vsm`; the `FROM scratch` image only packages that file and the context contains only `dist/vsm`. No host musl toolchain is needed. The toolchain, crate registry and target dir are cached in `vsm-rustup`/`vsm-cargo`/`vsm-build-cache` (or under `VSM_CACHE_DIR`); Cargo and rustup invalidate per dependency/toolchain change, and `--locked` makes a stale lockfile fail instead of silently re-resolving.
 
-## Agent commit signing
+## Agent commit attribution
 
-- Agent commits must use author and committer `OpenCode Agent (Big Pickle) <noreply@kronus.network>`.
-- The agent signing key is `029561648B9558A2F4457E890A8C95D41BC5B11D`.
-- The global config's `user.signingkey` points at a human hardware key, so every agent commit must override it per command, e.g. `git -c user.name="OpenCode Agent (Big Pickle)" -c user.email="noreply@kronus.network" -c user.signingkey=029561648B9558A2F4457E890A8C95D41BC5B11D commit -S029561648B9558A2F4457E890A8C95D41BC5B11D ... --trailer "Co-Authored-By: Mathieu Dugas <mathieu.dugas@gmail.com>"`.
-- Never run `git config` to set agent identity or signing key.
+- Use the committer identity as resolved by git config in effect (`user.name`, `user.email`, `user.signingkey`); do not hardcode a name, email, or key. Commits are signed with that configured signing key.
+- Every commit an agent creates or edits carries exactly this trailer: `Co-Authored-By: OpenCode Agent (<model>) <noreply@kronus.network>`, where `<model>` is the model running the session. Use the actual model name; never invent one.
+- Never reuse the agent identity as author or committer; never run `git config` from an agent.
