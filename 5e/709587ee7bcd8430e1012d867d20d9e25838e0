@@ -1,0 +1,14 @@
+AGENTS.md
+  h_160ec7d30f5a1d 29,31-33
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5e709587ee7bcd8430e1012d867d20d9e25838e0",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
