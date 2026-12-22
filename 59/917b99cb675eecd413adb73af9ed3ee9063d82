@@ -1,0 +1,26 @@
+rust-toolchain.toml
+  s_82632c2b21df4b::t_b14c4f1524edaf 3
+.github/workflows/test-suite.yml
+  s_82632c2b21df4b::t_866bbf7512529e 63
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "59917b99cb675eecd413adb73af9ed3ee9063d82",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  },
+  "sessions": {
+    "s_82632c2b21df4b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6401232bffecDtUEBXMJ16BER",
+        "model": "claude-haiku-5-5"
+      },
+      "human_author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
