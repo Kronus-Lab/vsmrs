@@ -60,7 +60,7 @@ jobs:
     - name: Check binary is statically linked
       run: |
         file dist/vsm | tee binary-file.txt
-        grep -q 'statically linked' binary-file.txt
+        grep -Eq 'statically linked|static-pie linked' binary-file.txt
         # musl static binaries are reported as "not a dynamic executable" by ldd.
         ldd_output=$(ldd dist/vsm 2>&1 || true)
         echo "$ldd_output"
