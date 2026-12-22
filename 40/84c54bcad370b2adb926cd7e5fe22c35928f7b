@@ -1,0 +1,14 @@
+.gitignore
+  h_160ec7d30f5a1d 33-35
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "4084c54bcad370b2adb926cd7e5fe22c35928f7b",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
