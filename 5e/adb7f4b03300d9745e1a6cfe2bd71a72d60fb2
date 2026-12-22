@@ -1,0 +1,24 @@
+Cargo.lock
+  s_9bec7441c8770f::t_ff69148bd97623 318,320,434,436,718,720,2458,2460,3059,3061
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "5eadb7f4b03300d9745e1a6cfe2bd71a72d60fb2",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  },
+  "sessions": {
+    "s_9bec7441c8770f": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d62685916ffeMjuYaZwTTkLL8F",
+        "model": "big-pickle"
+      },
+      "human_author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
