@@ -73,7 +73,7 @@ jobs:
         docker export "$container_id" | tar -t > image-files.txt
         cat image-files.txt
         # WORKDIR /app may add a directory entry; /vsm must be the only file.
-        files=$(grep -vE '/$|^\.$' image-files.txt || true)
+        files=$(grep -vE '/$|^\.$|^\.dockerenv$|^dev/console$|^etc/(hostname|hosts|mtab|resolv\.conf)$' image-files.txt || true)
         if [ "$files" != "vsm" ]; then
           echo "unexpected image files (expected only vsm): $files" >&2
           exit 1
