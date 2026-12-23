@@ -30,4 +30,7 @@ node_modules
 **/cypress/screenshots
 **/cypress/downloads
 
+# OpenCode
+.opencode
+
 .worktrees/
