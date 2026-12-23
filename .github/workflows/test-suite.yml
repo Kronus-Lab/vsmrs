@@ -68,12 +68,14 @@ jobs:
 
     - name: Check scratch image contents
       run: |
-        container_id=$(docker create kr0nus/vsm:devel)
-        trap 'docker rm -f "$container_id" >/dev/null 2>&1 || true' EXIT
-        docker export "$container_id" | tar -t > image-files.txt
+        # Read the image layers, not a container export: docker create/export adds runtime files (.dockerenv, etc/hosts, ...) that are not in the image.
+        docker save kr0nus/vsm:devel -o image.tar
+        mkdir image-layers
+        tar -xf image.tar -C image-layers
+        find image-layers -type f -print0 | xargs -0 -I{} sh -c 'tar -tf "$1" 2>/dev/null || true' _ {} | sed 's#^\./##' | sort -u > image-files.txt
         cat image-files.txt
         # WORKDIR /app may add a directory entry; /vsm must be the only file.
-        files=$(grep -vE '/$|^\.$|^\.dockerenv$|^dev/console$|^etc/(hostname|hosts|mtab|resolv\.conf)$' image-files.txt || true)
+        files=$(grep -vE '/$|^\.?$' image-files.txt || true)
         if [ "$files" != "vsm" ]; then
           echo "unexpected image files (expected only vsm): $files" >&2
           exit 1
