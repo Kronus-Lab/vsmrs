@@ -1,0 +1,27 @@
+cypress.config.js
+  s_82632c2b21df4b::t_4be237ac67cab1 6-8
+.github/workflows/test-suite.yml
+  s_82632c2b21df4b::t_e225e81bd57739 155-157
+  s_82632c2b21df4b::t_97f4120ce9ccf3 134-136
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e440389f7cfdfe5346b8102a4e0c9fcb7aacfae3",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  },
+  "sessions": {
+    "s_82632c2b21df4b": {
+      "agent_id": {
+        "tool": "opencode",
+        "id": "ses_d6401232bffecDtUEBXMJ16BER",
+        "model": "claude-haiku-5-5"
+      },
+      "human_author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
