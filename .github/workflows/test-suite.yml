@@ -132,8 +132,6 @@ jobs:
     - name: Execute test suite - Chrome
       uses: cypress-io/github-action@v6
       timeout-minutes: 10
-      env:
-        DEBUG: cypress:*
       with:
         browser: chrome
         spec: cypress/e2e/vsm.cy.js
@@ -153,8 +151,6 @@ jobs:
     - name: Execute test suite - Firefox
       uses: cypress-io/github-action@v6
       timeout-minutes: 10
-      env:
-        DEBUG: cypress:*
       with:
         browser: firefox
         spec: cypress/e2e/vsm.cy.js
