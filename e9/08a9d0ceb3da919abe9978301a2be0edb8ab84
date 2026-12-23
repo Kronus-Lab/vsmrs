@@ -1,0 +1,12 @@
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.8",
+  "base_commit_sha": "e908a9d0ceb3da919abe9978301a2be0edb8ab84",
+  "prompts": {},
+  "humans": {
+    "h_160ec7d30f5a1d": {
+      "author": "Mathieu Dugas <mathieu.dugas@gmail.com>"
+    }
+  }
+}
